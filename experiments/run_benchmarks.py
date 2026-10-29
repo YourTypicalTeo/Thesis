@@ -33,13 +33,15 @@ def build_branch_office_topology(inject_problem: str = "healthy") -> Mininet:
     web1 = net.addHost("web1", ip="172.16.20.10/24")
     gwA = net.addHost("gwA", ip="172.16.10.1/24")
     gwB = net.addHost("gwB", ip="172.16.20.1/24")
-    swA = net.addSwitch("swA")
-    swB = net.addSwitch("swB")
 
-    net.addLink(client1, swA, intfName1="client1-eth0")
-    net.addLink(gwA, swA, intfName1="gwA-lan")
-    net.addLink(web1, swB, intfName1="web1-eth0")
-    net.addLink(gwB, swB, intfName1="gwB-lan")
+    # Mininet requires switch names to contain numbers for default DPID generation
+    s3 = net.addSwitch("s3")
+    s4 = net.addSwitch("s4")
+
+    net.addLink(client1, s3, intfName1="client1-eth0")
+    net.addLink(gwA, s3, intfName1="gwA-lan")
+    net.addLink(web1, s4, intfName1="web1-eth0")
+    net.addLink(gwB, s4, intfName1="gwB-lan")
     net.addLink(gwA, gwB, intfName1="gwA-wan", intfName2="gwB-wan")
 
     net.start()
@@ -67,11 +69,11 @@ def build_branch_office_topology(inject_problem: str = "healthy") -> Mininet:
 
 
 def run_single_evaluation(
-    net: Mininet,
-    prompt: str,
-    verify_fn: Callable[[Mininet], bool],
-    description: str,
-    scenario_id: str,
+        net: Mininet,
+        prompt: str,
+        verify_fn: Callable[[Mininet], bool],
+        description: str,
+        scenario_id: str,
 ):
     net_tools.NET = net
     net_tools.reset_agent_memory()
@@ -85,9 +87,9 @@ def run_single_evaluation(
 
     try:
         for step in agent.stream(
-            {"messages": [("user", prompt)], "verification_attempts": 0},
-            config={"recursion_limit": 50},
-            stream_mode="values",
+                {"messages": [("user", prompt)], "verification_attempts": 0},
+                config={"recursion_limit": 50},
+                stream_mode="values",
         ):
             msg = step["messages"][-1]
             if getattr(msg, "tool_calls", None):
@@ -188,7 +190,8 @@ if __name__ == "__main__":
     print("\n" + "=" * 85)
     print(" FINAL THESIS BENCHMARK SUMMARY TABLE")
     print("=" * 85)
-    print(f"{'ID':<5} | {'Status':<6} | {'Turns':<5} | {'Read':<5} | {'Write':<5} | {'Total':<5} | {'Time (s)':<8} | Description")
+    print(
+        f"{'ID':<5} | {'Status':<6} | {'Turns':<5} | {'Read':<5} | {'Write':<5} | {'Total':<5} | {'Time (s)':<8} | Description")
     print("-" * 85)
     for r in results:
         print(
