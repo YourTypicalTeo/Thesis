@@ -1,12 +1,16 @@
 import sys
 from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
 from langchain_core.messages import HumanMessage
 
-sys.path.append(str(Path(__file__).resolve().parent))
 import tools.network_tools as net_tools
 from agent.network_agent import build_network_agent
-from topologies.multi_router_topo import build_multi_router_network
 from experiments.fault_injector import inject_fault
+from topologies.multi_router_topo import build_multi_router_network
 
 
 def start_interactive_chat():
@@ -39,9 +43,12 @@ def start_interactive_chat():
 
             if user_input.lower().startswith("/inject "):
                 fault_id = user_input.split()[1].upper()
-                inject_fault(net, fault_id)
-                net_tools.reset_agent_memory()
-                print(f"[!] Injected fault {fault_id} into live network.")
+                try:
+                    desc = inject_fault(net, fault_id)
+                    net_tools.reset_agent_memory()
+                    print(f"[!] Injected {desc}")
+                except ValueError as err:
+                    print(f"[!] {err}")
                 continue
 
             conversation_history.append(HumanMessage(content=user_input))

@@ -2,12 +2,17 @@ import csv
 import sys
 import time
 from pathlib import Path
+from typing import Callable
+
+# Ensure project root is on sys.path BEFORE importing local packages
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
 from mininet.log import setLogLevel
 from mininet.net import Mininet
 from mininet.node import OVSBridge
 
-sys.path.append(str(Path(__file__).resolve().parent.parent))
 import tools.network_tools as net_tools
 from agent.network_agent import build_network_agent
 from experiments.fault_injector import BENCHMARK_SCENARIOS, inject_fault
@@ -18,8 +23,8 @@ WRITE_TOOLS = {"set_interface_state", "configure_interface_ip", "manage_route"}
 
 def build_branch_office_topology(inject_problem: str = "healthy") -> Mininet:
     """
-    A completely different Mininet topology with different hostnames (client1, web1),
-    3 routers/switches, and 172.16.x.0/24 addressing to test true topology independence.
+    A different Mininet topology with different hostnames (client1, web1),
+    routers (gwA, gwB), and 172.16.x.0/24 addressing to test topology independence.
     """
     setLogLevel("warning")
     net = Mininet(switch=OVSBridge, controller=None)
@@ -39,15 +44,18 @@ def build_branch_office_topology(inject_problem: str = "healthy") -> Mininet:
 
     net.start()
 
-    gwA.cmd("ip addr add 10.255.0.1/30 dev gwA-wan && ip link set gwA-wan up")
-    gwB.cmd("ip addr add 10.255.0.2/30 dev gwB-wan && ip link set gwB-wan up")
+    gwA.cmd("ip addr flush dev gwA-lan && ip addr add 172.16.10.1/24 dev gwA-lan && ip link set gwA-lan up")
+    gwA.cmd("ip addr flush dev gwA-wan && ip addr add 10.255.0.1/30 dev gwA-wan && ip link set gwA-wan up")
     gwA.cmd("sysctl -w net.ipv4.ip_forward=1")
+
+    gwB.cmd("ip addr flush dev gwB-lan && ip addr add 172.16.20.1/24 dev gwB-lan && ip link set gwB-lan up")
+    gwB.cmd("ip addr flush dev gwB-wan && ip addr add 10.255.0.2/30 dev gwB-wan && ip link set gwB-wan up")
     gwB.cmd("sysctl -w net.ipv4.ip_forward=1")
 
-    client1.cmd("ip route add default via 172.16.10.1")
-    web1.cmd("ip route add default via 172.16.20.1")
-    gwA.cmd("ip route add 172.16.20.0/24 via 10.255.0.2")
-    gwB.cmd("ip route add 172.16.10.0/24 via 10.255.0.1")
+    client1.cmd("ip route replace default via 172.16.10.1")
+    web1.cmd("ip route replace default via 172.16.20.1")
+    gwA.cmd("ip route replace 172.16.20.0/24 via 10.255.0.2")
+    gwB.cmd("ip route replace 172.16.10.0/24 via 10.255.0.1")
 
     if inject_problem == "asymmetric_return_route":
         gwB.cmd("ip route del 172.16.10.0/24")
@@ -58,7 +66,13 @@ def build_branch_office_topology(inject_problem: str = "healthy") -> Mininet:
     return net
 
 
-def run_single_evaluation(net, prompt: str, verify_fn, description: str, scenario_id: str):
+def run_single_evaluation(
+    net: Mininet,
+    prompt: str,
+    verify_fn: Callable[[Mininet], bool],
+    description: str,
+    scenario_id: str,
+):
     net_tools.NET = net
     net_tools.reset_agent_memory()
     agent = build_network_agent(model_name="qwen2.5:7b")
@@ -112,7 +126,7 @@ if __name__ == "__main__":
 
     results = []
 
-    # 1. Healthy Network Test (F0) - Must PASS with 0 Write Calls
+    # 1. Healthy Network Baseline (F0)
     net = build_multi_router_network()
     try:
         res = run_single_evaluation(
@@ -122,9 +136,8 @@ if __name__ == "__main__":
             description="Healthy Network Baseline (Must make 0 unnecessary changes)",
             scenario_id="F0",
         )
-        # Ensure it didn't make unnecessary writes on a healthy network
         if res["write"] > 0:
-            res["status"] = "FAIL (Unnecessary Writes)"
+            res["status"] = "FAIL"
         results.append(res)
     finally:
         net.stop()
@@ -145,7 +158,7 @@ if __name__ == "__main__":
         finally:
             net.stop()
 
-    # 3. Unseen Topology Generalization Tests (G1 & G2: 172.16.x.x Branch Network)
+    # 3. Unseen Topology Generalization Tests (G1 & G2)
     net = build_branch_office_topology("asymmetric_return_route")
     try:
         res = run_single_evaluation(
@@ -173,12 +186,21 @@ if __name__ == "__main__":
         net.stop()
 
     print("\n" + "=" * 85)
-    print(" FINAL BENCHMARK SUMMARY TABLE")
+    print(" FINAL THESIS BENCHMARK SUMMARY TABLE")
     print("=" * 85)
-    print(f"{'ID':<5} | {'Status':<6} | {'Turns':<5} | {'Read':<5} | {'Write':<5} | {'Time (s)':<8} | Description")
+    print(f"{'ID':<5} | {'Status':<6} | {'Turns':<5} | {'Read':<5} | {'Write':<5} | {'Total':<5} | {'Time (s)':<8} | Description")
     print("-" * 85)
     for r in results:
         print(
             f"{r['id']:<5} | {r['status']:<6} | {r['turns']:<5} | {r['read']:<5} | "
-            f"{r['write']:<5} | {r['time']:<8} | {r['description']}"
+            f"{r['write']:<5} | {r['total']:<5} | {r['time']:<8} | {r['description']}"
         )
+
+    csv_path = Path(__file__).resolve().parent / "benchmark_results.csv"
+    with open(csv_path, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(
+            f, fieldnames=["id", "status", "turns", "read", "write", "total", "time", "description"]
+        )
+        writer.writeheader()
+        writer.writerows(results)
+    print(f"\n[+] Saved CSV results to: {csv_path}")
