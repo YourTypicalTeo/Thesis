@@ -1,8 +1,8 @@
 Scenario,Description,Status,Turns,Read_Calls,Write_Calls,Total_Tools,Time_s
-F1,Host interface h2-eth0 set to DOWN,FAIL,11,8,3,11,40.62
-F2,WAN transit interface r1-eth2 on router r1 set to DOWN,FAIL,12,8,4,12,53.5
-F3,Host h1 configured with wrong subnet IP (10.0.99.10/24 instead of 10.0.1.10/24) and lost default gateway,PASS,4,3,1,4,6.75
-F4,Default gateway deleted on host h1,PASS,4,3,1,4,9.09
-F5,Static route to 10.0.2.0/24 via 192.168.100.2 deleted from router r1,PASS,7,5,2,7,16.16
-F6,Return static route to 10.0.1.0/24 via 192.168.100.1 deleted from router r2,PASS,8,6,2,8,18.38
-F7,Static route 10.0.2.0/24 missing on r1 AND interface h3-eth0 is DOWN on h3,FAIL,11,9,2,11,28.32
+F1,Host interface h2-eth0 set to DOWN,FAIL,29,19,10,29,130.98
+F2,WAN transit interface r1-eth2 on router r1 set to DOWN,FAIL,29,8,21,29,74.82
+F3,Host h1 configured with wrong subnet IP (10.0.99.10/24 instead of 10.0.1.10/24) and lost default gateway,PASS,4,3,1,4,10.47
+F4,Default gateway deleted on host h1,PASS,4,3,1,4,9.16
+F5,Static route to 10.0.2.0/24 via 192.168.100.2 deleted from router r1,PASS,7,5,2,7,16.57
+F6,Return static route to 10.0.1.0/24 via 192.168.100.1 deleted from router r2,FAIL,29,18,11,29,106.41
+F7,Static route 10.0.2.0/24 missing on r1 AND interface h3-eth0 is DOWN on h3,FAIL,29,15,14,29,117.07

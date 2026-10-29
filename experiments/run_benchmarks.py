@@ -1,136 +1,184 @@
 import csv
 import sys
 import time
-import warnings
 from pathlib import Path
+
 from mininet.log import setLogLevel
-from mininet.clean import cleanup
-from langchain_ollama import ChatOllama
-from langgraph.prebuilt import create_react_agent
+from mininet.net import Mininet
+from mininet.node import OVSBridge
 
 sys.path.append(str(Path(__file__).resolve().parent.parent))
-
 import tools.network_tools as net_tools
-from topologies.multi_router_topo import build_reference_network
-from experiments.fault_injector import inject_fault
-from agent.network_agent import SYSTEM_PROMPT
+from agent.network_agent import build_network_agent
+from experiments.fault_injector import BENCHMARK_SCENARIOS, inject_fault
+from topologies.multi_router_topo import build_multi_router_network
 
-warnings.filterwarnings("ignore")
-
-READ_TOOLS = {"get_topology_summary", "run_ping", "run_traceroute", "get_node_interfaces", "get_routing_table"}
 WRITE_TOOLS = {"set_interface_state", "configure_interface_ip", "manage_route"}
 
-# Ground-truth verification pairs (src_node, dst_ip) for each scenario
-VERIFICATION_TARGETS = {
-    "F1": ("h1", "10.0.1.20"),
-    "F2": ("h1", "10.0.2.10"),
-    "F3": ("h1", "10.0.2.10"),
-    "F4": ("h1", "10.0.2.10"),
-    "F5": ("h1", "10.0.2.10"),
-    "F6": ("h1", "10.0.2.20"),
-    "F7": ("h1", "10.0.2.10"),
-}
+
+def build_branch_office_topology(inject_problem: str = "healthy") -> Mininet:
+    """
+    A completely different Mininet topology with different hostnames (client1, web1),
+    3 routers/switches, and 172.16.x.0/24 addressing to test true topology independence.
+    """
+    setLogLevel("warning")
+    net = Mininet(switch=OVSBridge, controller=None)
+
+    client1 = net.addHost("client1", ip="172.16.10.10/24")
+    web1 = net.addHost("web1", ip="172.16.20.10/24")
+    gwA = net.addHost("gwA", ip="172.16.10.1/24")
+    gwB = net.addHost("gwB", ip="172.16.20.1/24")
+    swA = net.addSwitch("swA")
+    swB = net.addSwitch("swB")
+
+    net.addLink(client1, swA, intfName1="client1-eth0")
+    net.addLink(gwA, swA, intfName1="gwA-lan")
+    net.addLink(web1, swB, intfName1="web1-eth0")
+    net.addLink(gwB, swB, intfName1="gwB-lan")
+    net.addLink(gwA, gwB, intfName1="gwA-wan", intfName2="gwB-wan")
+
+    net.start()
+
+    gwA.cmd("ip addr add 10.255.0.1/30 dev gwA-wan && ip link set gwA-wan up")
+    gwB.cmd("ip addr add 10.255.0.2/30 dev gwB-wan && ip link set gwB-wan up")
+    gwA.cmd("sysctl -w net.ipv4.ip_forward=1")
+    gwB.cmd("sysctl -w net.ipv4.ip_forward=1")
+
+    client1.cmd("ip route add default via 172.16.10.1")
+    web1.cmd("ip route add default via 172.16.20.1")
+    gwA.cmd("ip route add 172.16.20.0/24 via 10.255.0.2")
+    gwB.cmd("ip route add 172.16.10.0/24 via 10.255.0.1")
+
+    if inject_problem == "asymmetric_return_route":
+        gwB.cmd("ip route del 172.16.10.0/24")
+    elif inject_problem == "compound_wan_and_host":
+        gwA.cmd("ip route del 172.16.20.0/24")
+        web1.cmd("ip link set dev web1-eth0 down")
+
+    return net
 
 
-def verify_ground_truth(net, scenario_id: str) -> bool:
-    """Runs an independent ping outside the LLM agent to verify if connectivity is truly restored."""
-    src, dst_ip = VERIFICATION_TARGETS[scenario_id]
-    out = net[src].cmd(f"ping -c 2 -W 1 {dst_ip}")
-    return " 0% packet loss" in out
+def run_single_evaluation(net, prompt: str, verify_fn, description: str, scenario_id: str):
+    net_tools.NET = net
+    net_tools.reset_agent_memory()
+    agent = build_network_agent(model_name="qwen2.5:7b")
 
+    print(f"\n[*] Running {scenario_id}: {description}...")
+    start_time = time.time()
+    turns = 0
+    read_calls = 0
+    write_calls = 0
 
-def evaluate_all_scenarios(model_name: str = "qwen2.5:7b"):
-    setLogLevel("error")
-    scenarios = ["F1", "F2", "F3", "F4", "F5", "F6", "F7"]
-    results = []
-
-    print(f"\n======================================================================")
-    print(f" STARTING AUTOMATED BENCHMARK SUITE | MODEL: {model_name}")
-    print(f"======================================================================")
-
-    for sc_id in scenarios:
-        cleanup()
-        net = build_reference_network()
-        net_tools.NET = net
-
-        try:
-            fault_desc, prompt = inject_fault(net, sc_id)
-            print(f"\n[*] Running {sc_id}: {fault_desc}...")
-
-            llm = ChatOllama(model=model_name, temperature=0.0)
-            agent = create_react_agent(llm, net_tools.AGENT_TOOLS, prompt=SYSTEM_PROMPT)
-
-            start_t = time.time()
-            read_calls = 0
-            write_calls = 0
-            turns = 0
-
-            for step in agent.stream(
-                {"messages": [("user", prompt)]},
-                config={"recursion_limit": 60},
-                stream_mode="values",
-            ):
-                last_msg = step["messages"][-1]
-                if hasattr(last_msg, "tool_calls") and last_msg.tool_calls:
+    try:
+        for step in agent.stream(
+            {"messages": [("user", prompt)], "verification_attempts": 0},
+            config={"recursion_limit": 50},
+            stream_mode="values",
+        ):
+            msg = step["messages"][-1]
+            if getattr(msg, "tool_calls", None):
+                for tc in msg.tool_calls:
                     turns += 1
-                    for tc in last_msg.tool_calls:
-                        t_name = tc.get("name", "")
-                        if t_name in READ_TOOLS:
-                            read_calls += 1
-                        elif t_name in WRITE_TOOLS:
-                            write_calls += 1
-                        print(f"    -> [Turn {turns}] Tool Call: {t_name}({tc.get('args', {})})")
+                    t_name = tc["name"]
+                    if t_name in WRITE_TOOLS:
+                        write_calls += 1
+                    else:
+                        read_calls += 1
+                    print(f"    -> [Turn {turns}] Tool Call: {t_name}({tc['args']})")
+    except Exception as e:
+        print(f"    [!] Exception in {scenario_id}: {e}")
 
-            elapsed = round(time.time() - start_t, 2)
-            resolved = verify_ground_truth(net, sc_id)
-            status = "PASS" if resolved else "FAIL"
+    elapsed = round(time.time() - start_time, 2)
+    passed = verify_fn(net)
+    status = "PASS" if passed else "FAIL"
+    print(f"    => Result: {status} | Turns: {turns} | Read: {read_calls} | Write: {write_calls} | Time: {elapsed}s")
 
-            print(f"    => Result: {status} | Turns: {turns} | Read: {read_calls} | Write: {write_calls} | Time: {elapsed}s")
-
-            results.append({
-                "Scenario": sc_id,
-                "Description": fault_desc.split(": ", 1)[1],
-                "Status": status,
-                "Turns": turns,
-                "Read_Calls": read_calls,
-                "Write_Calls": write_calls,
-                "Total_Tools": read_calls + write_calls,
-                "Time_s": elapsed,
-            })
-
-        except Exception as e:
-            print(f"    [!] Exception in {sc_id}: {type(e).__name__}: {e}")
-            results.append({
-                "Scenario": sc_id,
-                "Description": "Error during execution",
-                "Status": "ERROR",
-                "Turns": 0,
-                "Read_Calls": 0,
-                "Write_Calls": 0,
-                "Total_Tools": 0,
-                "Time_s": 0.0,
-            })
-        finally:
-            net.stop()
-            cleanup()
-
-    # Save CSV
-    csv_path = Path(__file__).resolve().parent / "benchmark_results.csv"
-    with open(csv_path, "w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=results[0].keys())
-        writer.writeheader()
-        writer.writerows(results)
-
-    # Print Summary Table
-    print("\n======================================================================")
-    print(" FINAL THESIS BENCHMARK SUMMARY TABLE")
-    print("======================================================================")
-    print(f"{'ID':<4} | {'Status':<6} | {'Turns':<5} | {'Read':<5} | {'Write':<5} | {'Total':<5} | {'Time (s)':<8} | {'Description'}")
-    print("-" * 85)
-    for r in results:
-        print(f"{r['Scenario']:<4} | {r['Status']:<6} | {r['Turns']:<5} | {r['Read_Calls']:<5} | {r['Write_Calls']:<5} | {r['Total_Tools']:<5} | {r['Time_s']:<8} | {r['Description']}")
-    print(f"\n[+] Saved CSV results to: {csv_path}")
+    return {
+        "id": scenario_id,
+        "status": status,
+        "turns": turns,
+        "read": read_calls,
+        "write": write_calls,
+        "total": read_calls + write_calls,
+        "time": elapsed,
+        "description": description,
+    }
 
 
 if __name__ == "__main__":
-    evaluate_all_scenarios()
+    print("=" * 70)
+    print(" STARTING MULTI-TOPOLOGY BENCHMARK SUITE | MODEL: qwen2.5:7b")
+    print("=" * 70)
+
+    results = []
+
+    # 1. Healthy Network Test (F0) - Must PASS with 0 Write Calls
+    net = build_multi_router_network()
+    try:
+        res = run_single_evaluation(
+            net=net,
+            prompt="Audit this Mininet network. Determine if it is healthy or fix any issues found.",
+            verify_fn=lambda n: " 0% packet loss" in n["h1"].cmd("ping -c 2 -W 1 10.0.2.10"),
+            description="Healthy Network Baseline (Must make 0 unnecessary changes)",
+            scenario_id="F0",
+        )
+        # Ensure it didn't make unnecessary writes on a healthy network
+        if res["write"] > 0:
+            res["status"] = "FAIL (Unnecessary Writes)"
+        results.append(res)
+    finally:
+        net.stop()
+
+    # 2. Standard Benchmark Scenarios (F1 - F7)
+    for sc in BENCHMARK_SCENARIOS:
+        net = build_multi_router_network()
+        try:
+            inject_fault(net, sc["id"])
+            res = run_single_evaluation(
+                net=net,
+                prompt=sc["prompt"],
+                verify_fn=lambda n, s=sc: " 0% packet loss" in n[s["src"]].cmd(f"ping -c 2 -W 1 {s['dst_ip']}"),
+                description=sc["description"],
+                scenario_id=sc["id"],
+            )
+            results.append(res)
+        finally:
+            net.stop()
+
+    # 3. Unseen Topology Generalization Tests (G1 & G2: 172.16.x.x Branch Network)
+    net = build_branch_office_topology("asymmetric_return_route")
+    try:
+        res = run_single_evaluation(
+            net=net,
+            prompt="Host client1 (172.16.10.10) cannot reach server web1 (172.16.20.10). Diagnose and repair the network.",
+            verify_fn=lambda n: " 0% packet loss" in n["client1"].cmd("ping -c 2 -W 1 172.16.20.10"),
+            description="Unseen Topology (172.16.x.x): Missing return route on gwB",
+            scenario_id="G1",
+        )
+        results.append(res)
+    finally:
+        net.stop()
+
+    net = build_branch_office_topology("compound_wan_and_host")
+    try:
+        res = run_single_evaluation(
+            net=net,
+            prompt="Host client1 (172.16.10.10) cannot reach server web1 (172.16.20.10). Diagnose and repair the network.",
+            verify_fn=lambda n: " 0% packet loss" in n["client1"].cmd("ping -c 2 -W 1 172.16.20.10"),
+            description="Unseen Topology (172.16.x.x): Missing route on gwA AND web1-eth0 DOWN",
+            scenario_id="G2",
+        )
+        results.append(res)
+    finally:
+        net.stop()
+
+    print("\n" + "=" * 85)
+    print(" FINAL BENCHMARK SUMMARY TABLE")
+    print("=" * 85)
+    print(f"{'ID':<5} | {'Status':<6} | {'Turns':<5} | {'Read':<5} | {'Write':<5} | {'Time (s)':<8} | Description")
+    print("-" * 85)
+    for r in results:
+        print(
+            f"{r['id']:<5} | {r['status']:<6} | {r['turns']:<5} | {r['read']:<5} | "
+            f"{r['write']:<5} | {r['time']:<8} | {r['description']}"
+        )
