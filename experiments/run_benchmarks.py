@@ -165,7 +165,7 @@ if __name__ == "__main__":
     try:
         res = run_single_evaluation(
             net=net,
-            prompt="Host client1 (172.16.10.10) cannot reach server web1 (172.16.20.10). Diagnose and repair the network.",
+            prompt="Host client1 (172.16.10.10) cannot reach server web2 (172.16.20.10). Diagnose and repair the network.",
             verify_fn=lambda n: " 0% packet loss" in n["client1"].cmd("ping -c 2 -W 1 172.16.20.10"),
             description="Unseen Topology (172.16.x.x): Missing return route on gwB",
             scenario_id="G1",
