@@ -1,11 +1,11 @@
 id,status,turns,read,write,total,time,description
-F0,PASS,1,1,0,1,1.9,Healthy Network Baseline (Must make 0 unnecessary changes)
-F1,PASS,5,4,1,5,9.52,Host interface h2-eth0 set to DOWN
-F2,PASS,5,3,2,5,12.66,WAN transit interface r1-eth2 on router r1 set to DOWN
-F3,PASS,5,3,2,5,10.0,Host h1 configured with wrong subnet IP (10.0.99.10/24 instead of 10.0.1.10/24) and lost default gateway
-F4,PASS,8,7,1,8,10.72,Default gateway deleted on host h1
-F5,PASS,8,7,1,8,13.52,Static route to 10.0.2.0/24 via 192.168.100.2 deleted from router r1
-F6,PASS,8,7,1,8,14.27,Return static route to 10.0.1.0/24 via 192.168.100.1 deleted from router r2
-F7,PASS,20,15,5,20,58.01,Static route 10.0.2.0/24 missing on r1 AND interface h3-eth0 is DOWN on h3
-G1,PASS,8,7,1,8,14.1,Unseen Topology (172.16.x.x): Missing return route on gwB
-G2,PASS,12,10,2,12,21.77,Unseen Topology (172.16.x.x): Missing route on gwA AND web1-eth0 DOWN
+F0,PASS,1,1,0,1,9.97,Healthy Network Baseline (Must make 0 unnecessary changes)
+F1,PASS,5,4,1,5,11.56,Host interface h2-eth0 set to DOWN
+F2,PASS,5,3,2,5,13.11,WAN transit interface r1-eth2 on router r1 set to DOWN
+F3,PASS,5,3,2,5,10.43,Host h1 configured with wrong subnet IP (10.0.99.10/24 instead of 10.0.1.10/24) and lost default gateway
+F4,PASS,8,7,1,8,10.15,Default gateway deleted on host h1
+F5,PASS,7,6,1,7,13.22,Static route to 10.0.2.0/24 via 192.168.100.2 deleted from router r1
+F6,PASS,8,7,1,8,14.4,Return static route to 10.0.1.0/24 via 192.168.100.1 deleted from router r2
+F7,PASS,12,10,2,12,20.5,Static route 10.0.2.0/24 missing on r1 AND interface h3-eth0 is DOWN on h3
+G1,PASS,8,7,1,8,14.15,Unseen Topology (172.16.x.x): Missing return route on gwB
+G2,PASS,12,10,2,12,21.49,Unseen Topology (172.16.x.x): Missing route on gwA AND web1-eth0 DOWN
