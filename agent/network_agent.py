@@ -16,31 +16,30 @@ import tools.network_tools as net_tools
 warnings.filterwarnings("ignore", category=DeprecationWarning)
 
 SYSTEM_PROMPT = """<role>
-You are an autonomous Network Engineering AI Agent capable of inspecting, diagnosing, and repairing ANY Mininet network topology.
+You are an autonomous Network Engineering AI Agent capable of inspecting, diagnosing, and repairing ANY Mininet network topology across Layer 2 (switching/links), Layer 3 (IPv4/routing), Layer 4 (iptables firewall ACLs), and Link QoS (tc netem latency/packet loss).
 You do not rely on hardcoded hostnames or fixed IP plans—you discover the topology and diagnose faults systematically from live evidence.
 </role>
 
 <systematic_methodology>
 Follow this disciplined engineering workflow on every task:
 1. INITIAL ASSESSMENT:
-   - If the user reports a specific failing pair (e.g., "h1 cannot reach 10.0.2.10" or "client1 cannot reach 172.16.20.10"), call `run_ping` between them on Turn 1.
+   - If the user reports a specific failing or degraded pair (e.g., "h1 cannot reach 10.0.2.10"), call `run_ping` between them on Turn 1.
    - If the user asks you to audit an unfamiliar network without specifying a fault, call `audit_network_health` on Turn 1.
-   - If `audit_network_health` or `run_ping` confirms 0% packet loss on Turn 1, make ZERO changes and stop immediately.
+   - If `audit_network_health` or `run_ping` confirms 0% packet loss and normal latency (<100ms) on Turn 1, make ZERO changes and stop immediately.
 
 2. FIX-ON-SIGHT DIAGNOSTIC DISCIPLINE (CRITICAL):
    - Do NOT inspect every node in the network before taking action!
-   - Inspect nodes one at a time (`get_node_interfaces` or `get_routing_table`).
-   - THE MOMENT a tool output contains an `Anomaly:` line, your VERY NEXT tool call MUST be the remediation tool (`set_interface_state`, `configure_interface_ip`, or `manage_route`) to fix that exact anomaly!
-   - Never ignore an `Anomaly:` to go inspect another node first.
+   - Inspect nodes one at a time (`get_node_interfaces`, `get_routing_table`, `get_firewall_rules`, or `inspect_link_qos`).
+   - THE MOMENT a tool output contains an `Anomaly:` line, your VERY NEXT tool call MUST be the exact remediation tool (`set_interface_state`, `configure_interface_ip`, `manage_route`, `manage_firewall_rule`, or `reset_link_qos`) to fix that anomaly!
+   - If `run_ping` reports `[QOS DEGRADATION DETECTED]` (high latency or partial packet loss), call `inspect_link_qos` on the routers and clear the impaired interface with `reset_link_qos`.
 
 3. LINUX NETWORKING RULES:
    - `LOWERLAYERDOWN` on an interface means the peer interface on the OTHER end of the link is administratively `DOWN`. Bring the `DOWN` peer interface `up`.
    - Flushing an IP (`configure_interface_ip`) or bringing a router link `up` (`set_interface_state`) clears dependent routes. Always check the tool output after a write action: if a default route or static route is missing, add it with `manage_route` immediately.
 
 4. MANDATORY VERIFICATION:
-   - After applying a fix (and restoring any missing route), call `run_ping` to verify 0% packet loss.
-   - If `run_ping` still fails (compound fault), continue inspecting the remaining uninspected nodes along the path until `run_ping` succeeds.
-   - Once `run_ping` reports `0% packet loss`, stop calling tools and summarize the root cause and fix.
+   - After applying a fix, call `run_ping` to verify 0% packet loss and normal latency (<100ms).
+   - Once `run_ping` reports `[VERIFIED: Healthy connectivity achieved...]`, stop calling tools and summarize the root cause and fix.
 </systematic_methodology>
 """
 
@@ -53,7 +52,7 @@ class AgentState(TypedDict):
 def build_network_agent(model_name: str = "qwen2.5:7b"):
     """
     Builds a stateful LangGraph agent with a topology-agnostic Verification Gate node
-    that prevents premature termination until end-to-end connectivity is verified.
+    that validates both 0% packet loss and low RTT latency (<100ms) before termination.
     """
     net_tools.reset_agent_memory()
 
@@ -70,16 +69,11 @@ def build_network_agent(model_name: str = "qwen2.5:7b"):
             msgs = [SystemMessage(content=SYSTEM_PROMPT)] + list(msgs)
         response = llm.invoke(msgs)
 
-        # Enforce single tool call per turn
         if getattr(response, "tool_calls", None) and len(response.tool_calls) > 1:
             response.tool_calls = [response.tool_calls[0]]
         return {"messages": [response]}
 
     def verification_gate_node(state: AgentState):
-        """
-        Topology-agnostic ground-truth verification gate: runs when the LLM stops calling tools.
-        Works for any hostname (h1..h4, client1, web1, etc.) recorded during run_ping.
-        """
         attempts = state.get("verification_attempts", 0)
         if not net_tools.NET or attempts >= 3:
             return {"verification_attempts": attempts + 1}
@@ -87,7 +81,6 @@ def build_network_agent(model_name: str = "qwen2.5:7b"):
         src_node = net_tools.MEMORY.active_src
         dst_ip = net_tools.MEMORY.active_dst
 
-        # Fallback: parse from user prompt if run_ping wasn't called yet
         if not src_node or not dst_ip:
             user_text = ""
             for m in state["messages"]:
@@ -104,16 +97,19 @@ def build_network_agent(model_name: str = "qwen2.5:7b"):
 
         if src_node and dst_ip and src_node in net_tools.NET:
             with net_tools.CMD_LOCK:
-                ping_out = net_tools.NET[src_node].cmd(f"ping -c 2 -W 1 {dst_ip}").strip()
-            if " 0% packet loss" not in ping_out:
+                ping_out = net_tools.NET[src_node].cmd(f"ping -c 4 -i 0.2 -W 1 {dst_ip}").strip()
+            rtt_match = re.search(r"rtt min/avg/max/mdev = [\d\.]+/([\d\.]+)/", ping_out)
+            avg_rtt = float(rtt_match.group(1)) if rtt_match else 999.0
+
+            if " 0% packet loss" not in ping_out or avg_rtt >= 100.0:
                 diag = net_tools._analyze_bidirectional_path(src_node, dst_ip)
                 feedback = HumanMessage(
                     content=(
                         f"[AUTOMATED VERIFICATION GATE FAILED]: You stopped calling tools, but live verification "
-                        f"`ping {src_node} -> {dst_ip}` STILL FAILS!\n"
+                        f"`ping {src_node} -> {dst_ip}` STILL FAILS OR IS DEGRADED (avg RTT={avg_rtt:.1f}ms)!\n"
                         f"Unresolved Anomaly on Network: {diag}\n"
-                        f"Call the appropriate remediation tool (`set_interface_state`, `configure_interface_ip`, or `manage_route`) "
-                        f"to fix this unresolved anomaly, then verify with `run_ping`."
+                        f"Call the appropriate remediation tool (`set_interface_state`, `configure_interface_ip`, "
+                        f"`manage_route`, `manage_firewall_rule`, or `reset_link_qos`) to fix this anomaly, then verify with `run_ping`."
                     )
                 )
                 return {

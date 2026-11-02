@@ -46,6 +46,20 @@ def _fault_f7(net: Mininet) -> str:
     return "F7 (Compound): Static route 10.0.2.0/24 missing on r1 AND interface h3-eth0 is DOWN on h3"
 
 
+def _fault_f8(net: Mininet) -> str:
+    """F8: Layer-4 Firewall/ACL blockade - drop forwarded ICMP traffic on router r1."""
+    net["r1"].cmd("iptables -F FORWARD")
+    net["r1"].cmd("iptables -I FORWARD 1 -p icmp -j DROP")
+    return "F8 (Firewall ACL): iptables FORWARD DROP rule blocking ICMP traffic on router r1"
+
+
+def _fault_f9(net: Mininet) -> str:
+    """F9: QoS / Link impairment - inject 60% packet loss and 350ms delay on WAN link r1-eth2."""
+    net["r1"].cmd("tc qdisc del dev r1-eth2 root 2>/dev/null")
+    net["r1"].cmd("tc qdisc add dev r1-eth2 root netem delay 350ms loss 60%")
+    return "F9 (QoS Degradation): tc netem 350ms delay and 60% packet loss on WAN interface r1-eth2"
+
+
 SCENARIO_FUNCTIONS: Dict[str, Callable[[Mininet], str]] = {
     "F1": _fault_f1,
     "F2": _fault_f2,
@@ -54,6 +68,8 @@ SCENARIO_FUNCTIONS: Dict[str, Callable[[Mininet], str]] = {
     "F5": _fault_f5,
     "F6": _fault_f6,
     "F7": _fault_f7,
+    "F8": _fault_f8,
+    "F9": _fault_f9,
 }
 
 BENCHMARK_SCENARIOS: List[Dict[str, Any]] = [
@@ -106,11 +122,25 @@ BENCHMARK_SCENARIOS: List[Dict[str, Any]] = [
         "description": "Static route 10.0.2.0/24 missing on r1 AND interface h3-eth0 is DOWN on h3",
         "prompt": "Host h1 (10.0.1.10) cannot reach host h3 (10.0.2.10). Diagnose and fix all network faults preventing connectivity.",
     },
+    {
+        "id": "F8",
+        "src": "h1",
+        "dst_ip": "10.0.2.10",
+        "description": "Firewall ACL (iptables FORWARD DROP) blocking traffic on router r1",
+        "prompt": "Host h1 (10.0.1.10) cannot reach host h3 (10.0.2.10) even though links appear up. Diagnose and fix any routing or firewall issues.",
+    },
+    {
+        "id": "F9",
+        "src": "h1",
+        "dst_ip": "10.0.2.10",
+        "description": "WAN Link QoS Degradation (350ms latency & 60% packet loss via tc netem on r1-eth2)",
+        "prompt": "Host h1 (10.0.1.10) experiences severe packet loss and high latency (>300ms) reaching host h3 (10.0.2.10). Diagnose and fix the link QoS impairment.",
+    },
 ]
 
 
 def inject_fault(net: Mininet, fault_id: str) -> str:
-    """Injects the specified fault scenario (F1-F7) into the live Mininet network."""
+    """Injects the specified fault scenario (F1-F9) into the live Mininet network."""
     key = fault_id.upper().strip()
     if key not in SCENARIO_FUNCTIONS:
         raise ValueError(f"Unknown fault ID '{fault_id}'. Valid IDs: {list(SCENARIO_FUNCTIONS.keys())}")

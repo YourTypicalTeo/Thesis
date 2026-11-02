@@ -7,7 +7,7 @@ import threading
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 if str(PROJECT_ROOT) not in sys.path:
@@ -25,18 +25,23 @@ from experiments.fault_injector import BENCHMARK_SCENARIOS, inject_fault
 from experiments.run_benchmarks import build_branch_office_topology
 from topologies.multi_router_topo import build_multi_router_network
 
-WRITE_TOOLS = {"set_interface_state", "configure_interface_ip", "manage_route"}
+WRITE_TOOLS = {
+    "set_interface_state",
+    "configure_interface_ip",
+    "manage_route",
+    "manage_firewall_rule",
+    "reset_link_qos",
+}
 
 STATE = {
-    "topology_id": "enterprise",  # "enterprise" (10.0.x.x) or "branch" (172.16.x.x)
+    "topology_id": "enterprise",
     "active_fault": "Healthy (F0)",
     "agent_running": False,
-    "conversation_history": [],
+    "last_rca": None,
 }
 
 
 def _start_topology(topo_id: str, branch_fault: str = "healthy"):
-    """Safely stops any existing Mininet instance and starts the requested topology."""
     if net_tools.NET is not None:
         try:
             net_tools.NET.stop()
@@ -51,7 +56,6 @@ def _start_topology(topo_id: str, branch_fault: str = "healthy"):
 
     net_tools.reset_agent_memory()
     STATE["active_fault"] = "Healthy (F0)" if branch_fault == "healthy" else branch_fault
-    STATE["conversation_history"] = []
 
 
 @asynccontextmanager
@@ -68,22 +72,16 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="AION-NOC Autonomous Network Operations Center", lifespan=lifespan)
 
 
-# =====================================================================
-# LIVE TOPOLOGY & TELEMETRY SNAPSHOT BUILDER
-# =====================================================================
-
 def get_live_network_snapshot() -> Dict[str, Any]:
-    """Collects live L2/L3 state from Mininet to render the NOC topology and tables."""
     net = net_tools.NET
     if not net:
-        return {"nodes": [], "links": [], "anomalies": [], "overall_status": "OFFLINE"}
+        return {"nodes": [], "links": [], "anomalies": [], "overall_status": "OFFLINE", "rollback_available": False}
 
     with net_tools.CMD_LOCK:
         nodes_data = []
         anomalies = []
         peer_map = net_tools._get_peer_map()
 
-        # 1. Inspect Hosts & Routers
         for h in net.hosts:
             role = net_tools._get_node_role(h.name)
             if role == "L2-Switch":
@@ -91,6 +89,10 @@ def get_live_network_snapshot() -> Dict[str, Any]:
             intfs = net_tools._parse_node_interfaces(h.name)
             routes_raw = net[h.name].cmd("ip -c=never route show").strip()
             routes_list = [r.strip() for r in routes_raw.splitlines() if r.strip()]
+            fw_rules = [r.strip() for r in net[h.name].cmd("iptables -S").splitlines() if r.strip()]
+            fw_drops = net_tools._has_firewall_drops(h.name)
+            arp_raw = net[h.name].cmd("ip -c=never neigh show").strip()
+            arp_list = [a.strip() for a in arp_raw.splitlines() if a.strip()]
 
             node_status = "healthy"
             node_issues = []
@@ -110,6 +112,13 @@ def get_live_network_snapshot() -> Dict[str, Any]:
                     node_issues.append(msg)
                     anomalies.append({"severity": "warning", "node": h.name, "message": msg})
 
+                if i.get("qdisc"):
+                    if node_status != "critical":
+                        node_status = "warning"
+                    msg = f"{h.name}:{i['intf']} QoS degraded ({i['qdisc']})"
+                    node_issues.append(msg)
+                    anomalies.append({"severity": "warning", "node": h.name, "message": msg})
+
                 expected_net = net_tools._infer_expected_subnet(h.name, i["intf"])
                 if i["ips"] and expected_net:
                     try:
@@ -122,6 +131,12 @@ def get_live_network_snapshot() -> Dict[str, Any]:
                     except ValueError:
                         pass
 
+            if fw_drops:
+                node_status = "critical"
+                msg = f"{h.name} has active iptables DROP rule: {fw_drops[0]}"
+                node_issues.append(msg)
+                anomalies.append({"severity": "critical", "node": h.name, "message": msg})
+
             if role == "End-Host" and "default" not in routes_raw:
                 if node_status != "critical":
                     node_status = "warning"
@@ -129,8 +144,7 @@ def get_live_network_snapshot() -> Dict[str, Any]:
                 node_issues.append(msg)
                 anomalies.append({"severity": "warning", "node": h.name, "message": msg})
             elif role == "Router":
-                missing_routes = net_tools._get_missing_router_routes(h.name)
-                for m_net, nh_ip, owner_r in missing_routes:
+                for m_net, nh_ip, owner_r in net_tools._get_missing_router_routes(h.name):
                     if node_status != "critical":
                         node_status = "warning"
                     msg = f"Router {h.name} missing route to {m_net} (via {nh_ip} on {owner_r})"
@@ -143,10 +157,12 @@ def get_live_network_snapshot() -> Dict[str, Any]:
                 "status": node_status,
                 "interfaces": intfs,
                 "routes": routes_list,
+                "firewall": fw_rules,
+                "has_fw_drop": bool(fw_drops),
+                "arp": arp_list,
                 "issues": node_issues,
             })
 
-        # 2. Add L2 Switches
         for s in net.switches:
             nodes_data.append({
                 "id": s.name,
@@ -154,26 +170,30 @@ def get_live_network_snapshot() -> Dict[str, Any]:
                 "status": "healthy",
                 "interfaces": [],
                 "routes": ["L2 MAC Learning Bridge (OVSBridge)"],
+                "firewall": [],
+                "has_fw_drop": False,
+                "arp": [],
                 "issues": [],
             })
 
-        # 3. Build Links with State
-        intf_state_lookup = {}
+        intf_lookup = {}
         for nd in nodes_data:
             for i in nd["interfaces"]:
-                intf_state_lookup[f"{nd['id']}:{i['intf']}"] = i["state"]
+                intf_lookup[f"{nd['id']}:{i['intf']}"] = i
 
         links_data = []
         for link in net.links:
             n1, i1 = link.intf1.node.name, link.intf1.name.split("@")[0]
             n2, i2 = link.intf2.node.name, link.intf2.name.split("@")[0]
-            s1 = intf_state_lookup.get(f"{n1}:{i1}", "UP")
-            s2 = intf_state_lookup.get(f"{n2}:{i2}", "UP")
+            info1 = intf_lookup.get(f"{n1}:{i1}", {"state": "UP", "qdisc": ""})
+            info2 = intf_lookup.get(f"{n2}:{i2}", {"state": "UP", "qdisc": ""})
 
             link_status = "healthy"
-            if s1 == "DOWN" or s2 == "DOWN":
+            if info1["state"] == "DOWN" or info2["state"] == "DOWN":
                 link_status = "critical"
-            elif "LOWERLAYERDOWN" in s1 or "LOWERLAYERDOWN" in s2:
+            elif info1.get("qdisc") or info2.get("qdisc"):
+                link_status = "warning"
+            elif "LOWERLAYERDOWN" in info1["state"] or "LOWERLAYERDOWN" in info2["state"]:
                 link_status = "warning"
 
             links_data.append({
@@ -195,15 +215,12 @@ def get_live_network_snapshot() -> Dict[str, Any]:
             "active_fault": STATE["active_fault"],
             "agent_running": STATE["agent_running"],
             "overall_status": overall,
+            "rollback_available": net_tools.MEMORY.last_snapshot is not None,
             "nodes": nodes_data,
             "links": links_data,
             "anomalies": anomalies,
         }
 
-
-# =====================================================================
-# API ENDPOINTS
-# =====================================================================
 
 class FaultRequest(BaseModel):
     scenario_id: str
@@ -215,6 +232,12 @@ class TopologyRequest(BaseModel):
 
 class PromptRequest(BaseModel):
     prompt: str
+
+
+class ToggleIntfRequest(BaseModel):
+    node: str
+    interface: str
+    state: str
 
 
 @app.get("/api/state")
@@ -265,9 +288,28 @@ def api_inject_fault(req: FaultRequest):
     return {"snapshot": get_live_network_snapshot(), "suggested_prompt": prompt}
 
 
+@app.post("/api/node/interface")
+def api_manual_toggle_interface(req: ToggleIntfRequest):
+    """Allows the operator to manually toggle an interface UP/DOWN from the Node Drawer."""
+    if not net_tools.NET or req.node not in net_tools.NET:
+        raise HTTPException(status_code=404, detail="Node not found.")
+    with net_tools.CMD_LOCK:
+        st = "down" if req.state.lower() == "down" else "up"
+        net_tools.NET[req.node].cmd(f"ip link set dev {req.interface} {st}")
+    STATE["active_fault"] = f"Manual: {req.node}:{req.interface} set {st.upper()}"
+    return get_live_network_snapshot()
+
+
+@app.post("/api/rollback")
+def api_rollback():
+    if STATE["agent_running"]:
+        raise HTTPException(status_code=409, detail="Agent is currently running.")
+    ok, msg = net_tools.restore_last_snapshot()
+    return {"ok": ok, "message": msg, "snapshot": get_live_network_snapshot()}
+
+
 @app.post("/api/ping-audit")
 def api_ping_audit():
-    """Runs a quick connectivity check across all End-Hosts."""
     net = net_tools.NET
     if not net:
         raise HTTPException(status_code=500, detail="Network not initialized")
@@ -287,7 +329,6 @@ def api_ping_audit():
 
 @app.post("/api/agent/stream")
 def api_agent_stream(req: PromptRequest):
-    """Streams live LangGraph turns (tool calls, outputs, verification gate, final answer) via SSE."""
     if STATE["agent_running"]:
         raise HTTPException(status_code=409, detail="Agent is already running a task.")
 
@@ -299,10 +340,11 @@ def api_agent_stream(req: PromptRequest):
         turns = 0
         reads = 0
         writes = 0
+        trace_steps: List[Dict[str, Any]] = []
         try:
             net_tools.reset_agent_memory()
             agent = build_network_agent(model_name="qwen2.5:7b")
-            seen_msg_count = 1  # Skip initial user message
+            seen_msg_count = 1
 
             for step in agent.stream(
                 {"messages": [HumanMessage(content=req.prompt)], "verification_attempts": 0},
@@ -324,6 +366,15 @@ def api_agent_stream(req: PromptRequest):
                                 writes += 1
                             else:
                                 reads += 1
+                            step_rec = {
+                                "turn": turns,
+                                "tool": t_name,
+                                "category": "WRITE" if is_write else "READ",
+                                "args": tc["args"],
+                                "elapsed": round(time.time() - start_ts, 2),
+                                "output": "",
+                            }
+                            trace_steps.append(step_rec)
                             event_queue.put({
                                 "type": "tool_call",
                                 "turn": turns,
@@ -332,9 +383,11 @@ def api_agent_stream(req: PromptRequest):
                                 "args": tc["args"],
                                 "reads": reads,
                                 "writes": writes,
-                                "elapsed": round(time.time() - start_ts, 2),
+                                "elapsed": step_rec["elapsed"],
                             })
                     elif msg_type == "ToolMessage":
+                        if trace_steps:
+                            trace_steps[-1]["output"] = m.content
                         event_queue.put({
                             "type": "tool_output",
                             "content": m.content,
@@ -347,14 +400,27 @@ def api_agent_stream(req: PromptRequest):
                             "content": m.content,
                         })
                     elif msg_type == "AIMessage" and m.content and not getattr(m, "tool_calls", None):
+                        elapsed_total = round(time.time() - start_ts, 2)
+                        STATE["last_rca"] = {
+                            "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+                            "scenario": STATE["active_fault"],
+                            "prompt": req.prompt,
+                            "turns": turns,
+                            "reads": reads,
+                            "writes": writes,
+                            "elapsed": elapsed_total,
+                            "steps": trace_steps,
+                            "summary": m.content,
+                        }
                         event_queue.put({
                             "type": "final_summary",
                             "content": m.content,
                             "turns": turns,
                             "reads": reads,
                             "writes": writes,
-                            "elapsed": round(time.time() - start_ts, 2),
+                            "elapsed": elapsed_total,
                             "snapshot": get_live_network_snapshot(),
+                            "rca": STATE["last_rca"],
                         })
         except Exception as e:
             event_queue.put({"type": "error", "message": str(e)})
@@ -373,10 +439,6 @@ def api_agent_stream(req: PromptRequest):
 
     return StreamingResponse(event_generator(), media_type="text/event-stream")
 
-
-# =====================================================================
-# FRONTEND SINGLE-PAGE APPLICATION (HTML5 / CSS3 / JS)
-# =====================================================================
 
 HTML_PAGE = r"""<!DOCTYPE html>
 <html lang="en" data-theme="dark">
@@ -408,7 +470,6 @@ HTML_PAGE = r"""<!DOCTYPE html>
       --accent-cyan-bg: rgba(14, 165, 233, 0.12);
       --canvas-grid: rgba(148, 163, 184, 0.06);
       --node-fill: #151e2e;
-      --shadow: 0 4px 20px rgba(0, 0, 0, 0.35);
     }
 
     :root[data-theme="light"] {
@@ -431,7 +492,6 @@ HTML_PAGE = r"""<!DOCTYPE html>
       --accent-cyan-bg: rgba(2, 132, 199, 0.1);
       --canvas-grid: rgba(15, 23, 42, 0.05);
       --node-fill: #ffffff;
-      --shadow: 0 2px 10px rgba(15, 23, 42, 0.06);
     }
 
     * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -445,14 +505,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
       display: flex;
       flex-direction: column;
       overflow: hidden;
-      transition: background-color 0.15s ease, color 0.15s ease;
     }
+    code, pre, .mono { font-family: 'JetBrains Mono', monospace; }
 
-    code, pre, .mono {
-      font-family: 'JetBrains Mono', monospace;
-    }
-
-    /* TOP COMMAND BAR */
     .topbar {
       height: 54px;
       background: var(--bg-panel);
@@ -463,451 +518,157 @@ HTML_PAGE = r"""<!DOCTYPE html>
       padding: 0 18px;
       flex-shrink: 0;
     }
-    .brand {
-      display: flex;
-      align-items: center;
-      gap: 12px;
-    }
+    .brand { display: flex; align-items: center; gap: 12px; }
     .brand-mark {
-      width: 28px;
-      height: 28px;
-      border-radius: 6px;
-      background: var(--accent-cyan-bg);
-      border: 1px solid var(--accent-cyan);
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      color: var(--accent-cyan);
-      font-weight: 700;
-      font-family: 'JetBrains Mono', monospace;
-      font-size: 12px;
+      width: 28px; height: 28px; border-radius: 6px;
+      background: var(--accent-cyan-bg); border: 1px solid var(--accent-cyan);
+      display: flex; align-items: center; justify-content: center;
+      color: var(--accent-cyan); font-weight: 700; font-family: 'JetBrains Mono', monospace; font-size: 12px;
     }
-    .brand-title {
-      font-weight: 700;
-      font-size: 14px;
-      letter-spacing: -0.01em;
-    }
-    .brand-sub {
-      color: var(--text-muted);
-      font-size: 11px;
-      font-family: 'JetBrains Mono', monospace;
-    }
-
-    .topbar-controls {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-    }
+    .brand-title { font-weight: 700; font-size: 14px; }
+    .brand-sub { color: var(--text-muted); font-size: 11px; font-family: 'JetBrains Mono', monospace; }
+    .topbar-controls { display: flex; align-items: center; gap: 8px; }
 
     .status-pill {
-      display: inline-flex;
-      align-items: center;
-      gap: 7px;
-      padding: 5px 11px;
-      border-radius: 999px;
-      font-family: 'JetBrains Mono', monospace;
-      font-size: 11px;
-      font-weight: 600;
+      display: inline-flex; align-items: center; gap: 7px;
+      padding: 5px 11px; border-radius: 999px;
+      font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 600;
       border: 1px solid transparent;
     }
-    .status-pill.HEALTHY {
-      background: var(--accent-green-bg);
-      color: var(--accent-green);
-      border-color: var(--accent-green);
-    }
-    .status-pill.WARNING {
-      background: var(--accent-amber-bg);
-      color: var(--accent-amber);
-      border-color: var(--accent-amber);
-    }
-    .status-pill.CRITICAL {
-      background: var(--accent-red-bg);
-      color: var(--accent-red);
-      border-color: var(--accent-red);
-    }
-    .status-dot {
-      width: 7px;
-      height: 7px;
-      border-radius: 50%;
-      background: currentColor;
-    }
+    .status-pill.HEALTHY { background: var(--accent-green-bg); color: var(--accent-green); border-color: var(--accent-green); }
+    .status-pill.WARNING { background: var(--accent-amber-bg); color: var(--accent-amber); border-color: var(--accent-amber); }
+    .status-pill.CRITICAL { background: var(--accent-red-bg); color: var(--accent-red); border-color: var(--accent-red); }
+    .status-dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
 
     .btn, select {
-      background: var(--bg-elevated);
-      color: var(--text-primary);
-      border: 1px solid var(--border);
-      padding: 6px 12px;
-      border-radius: 6px;
-      font-size: 12px;
-      font-weight: 500;
-      cursor: pointer;
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      transition: border-color 0.15s ease, background 0.15s ease;
+      background: var(--bg-elevated); color: var(--text-primary);
+      border: 1px solid var(--border); padding: 6px 11px; border-radius: 6px;
+      font-size: 12px; font-weight: 500; cursor: pointer;
+      display: inline-flex; align-items: center; gap: 6px;
     }
-    .btn:hover, select:hover {
-      border-color: var(--accent-cyan);
-    }
-    .btn-primary {
-      background: var(--accent-cyan);
-      color: #ffffff;
-      border-color: var(--accent-cyan);
-      font-weight: 600;
-    }
-    .btn-primary:hover {
-      opacity: 0.92;
-    }
+    .btn:hover:not(:disabled), select:hover { border-color: var(--accent-cyan); }
+    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .btn-primary { background: var(--accent-cyan); color: #ffffff; border-color: var(--accent-cyan); font-weight: 600; }
 
-    /* MAIN GRID WORKSPACE */
     .workspace {
-      flex: 1;
-      display: grid;
-      grid-template-columns: 300px 1fr 430px;
-      gap: 1px;
-      background: var(--border);
-      overflow: hidden;
+      flex: 1; display: grid; grid-template-columns: 310px 1fr 430px;
+      gap: 1px; background: var(--border); overflow: hidden;
     }
-
-    .panel {
-      background: var(--bg-panel);
-      display: flex;
-      flex-direction: column;
-      overflow: hidden;
-    }
-
+    .panel { background: var(--bg-panel); display: flex; flex-direction: column; overflow: hidden; }
     .panel-header {
-      padding: 10px 14px;
-      border-bottom: 1px solid var(--border);
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      font-weight: 600;
-      font-size: 11px;
-      text-transform: uppercase;
-      letter-spacing: 0.06em;
-      color: var(--text-secondary);
-      background: var(--bg-elevated);
-      flex-shrink: 0;
+      padding: 9px 14px; border-bottom: 1px solid var(--border);
+      display: flex; align-items: center; justify-content: space-between;
+      font-weight: 600; font-size: 11px; text-transform: uppercase;
+      letter-spacing: 0.05em; color: var(--text-secondary); background: var(--bg-elevated); flex-shrink: 0;
     }
+    .panel-body { padding: 12px; overflow-y: auto; flex: 1; }
 
-    .panel-body {
-      padding: 12px;
-      overflow-y: auto;
-      flex: 1;
-    }
-
-    /* LEFT COLUMN: FAULT INJECTION & ANOMALIES */
-    .scenario-grid {
-      display: flex;
-      flex-direction: column;
-      gap: 6px;
-    }
+    .scenario-grid { display: flex; flex-direction: column; gap: 6px; }
     .scenario-card {
-      background: var(--bg-elevated);
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      padding: 8px 10px;
-      cursor: pointer;
-      text-align: left;
-      transition: all 0.12s ease;
+      background: var(--bg-elevated); border: 1px solid var(--border);
+      border-radius: 6px; padding: 7px 10px; cursor: pointer; text-align: left;
     }
-    .scenario-card:hover {
-      border-color: var(--accent-cyan);
-    }
-    .scenario-card.active {
-      border-color: var(--accent-amber);
-      background: var(--accent-amber-bg);
-    }
-    .sc-top {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      margin-bottom: 3px;
-    }
-    .sc-id {
-      font-family: 'JetBrains Mono', monospace;
-      font-weight: 700;
-      font-size: 11px;
-      color: var(--accent-cyan);
-    }
+    .scenario-card:hover { border-color: var(--accent-cyan); }
+    .scenario-card.active { border-color: var(--accent-amber); background: var(--accent-amber-bg); }
+    .sc-top { display: flex; align-items: center; justify-content: space-between; margin-bottom: 2px; }
+    .sc-id { font-family: 'JetBrains Mono', monospace; font-weight: 700; font-size: 11px; color: var(--accent-cyan); }
     .sc-tag {
-      font-size: 10px;
-      font-family: 'JetBrains Mono', monospace;
-      padding: 1px 6px;
-      border-radius: 4px;
-      background: var(--bg-panel);
-      color: var(--text-secondary);
-      border: 1px solid var(--border);
+      font-size: 10px; font-family: 'JetBrains Mono', monospace; padding: 1px 6px;
+      border-radius: 4px; background: var(--bg-panel); color: var(--text-secondary); border: 1px solid var(--border);
     }
-    .sc-desc {
-      font-size: 11.5px;
-      color: var(--text-secondary);
-      line-height: 1.35;
-    }
+    .sc-desc { font-size: 11px; color: var(--text-secondary); }
 
-    .anomaly-list {
-      display: flex;
-      flex-direction: column;
-      gap: 6px;
-      margin-top: 8px;
-    }
-    .anomaly-item {
-      padding: 8px 10px;
-      border-radius: 6px;
-      font-size: 11.5px;
-      font-family: 'JetBrains Mono', monospace;
-      border-left: 3px solid;
-    }
-    .anomaly-item.critical {
-      background: var(--accent-red-bg);
-      border-left-color: var(--accent-red);
-      color: var(--accent-red);
-    }
-    .anomaly-item.warning {
-      background: var(--accent-amber-bg);
-      border-left-color: var(--accent-amber);
-      color: var(--accent-amber);
-    }
-    .anomaly-item.healthy {
-      background: var(--accent-green-bg);
-      border-left-color: var(--accent-green);
-      color: var(--accent-green);
-    }
+    .anomaly-list { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+    .anomaly-item { padding: 7px 10px; border-radius: 6px; font-size: 11px; font-family: 'JetBrains Mono', monospace; border-left: 3px solid; }
+    .anomaly-item.critical { background: var(--accent-red-bg); border-left-color: var(--accent-red); color: var(--accent-red); }
+    .anomaly-item.warning { background: var(--accent-amber-bg); border-left-color: var(--accent-amber); color: var(--accent-amber); }
+    .anomaly-item.healthy { background: var(--accent-green-bg); border-left-color: var(--accent-green); color: var(--accent-green); }
 
-    /* CENTER COLUMN: TOPOLOGY CANVAS & NODE / BENCHMARK TABS */
-    .center-tabs {
-      display: flex;
-      gap: 4px;
-    }
+    .center-tabs { display: flex; gap: 4px; }
     .tab-btn {
-      background: transparent;
-      border: 1px solid transparent;
-      color: var(--text-secondary);
-      padding: 4px 10px;
-      border-radius: 4px;
-      font-size: 11px;
-      font-weight: 600;
-      cursor: pointer;
+      background: transparent; border: 1px solid transparent; color: var(--text-secondary);
+      padding: 4px 9px; border-radius: 4px; font-size: 11px; font-weight: 600; cursor: pointer;
     }
-    .tab-btn.active {
-      background: var(--accent-cyan-bg);
-      color: var(--accent-cyan);
-      border-color: var(--accent-cyan);
-    }
+    .tab-btn.active { background: var(--accent-cyan-bg); color: var(--accent-cyan); border-color: var(--accent-cyan); }
 
     .topology-container {
-      height: 330px;
-      border-bottom: 1px solid var(--border);
-      position: relative;
+      height: 325px; border-bottom: 1px solid var(--border); position: relative;
       background-image: radial-gradient(var(--canvas-grid) 1px, transparent 1px);
-      background-size: 18px 18px;
-      flex-shrink: 0;
+      background-size: 18px 18px; flex-shrink: 0; overflow: hidden;
     }
-    svg#topo-svg {
-      width: 100%;
-      height: 100%;
-      display: block;
-    }
+    svg#topo-svg { width: 100%; height: 100%; display: block; }
+    .svg-node { cursor: pointer; }
     .topo-legend {
-      position: absolute;
-      bottom: 10px;
-      left: 12px;
-      display: flex;
-      gap: 12px;
-      background: var(--bg-panel);
-      border: 1px solid var(--border);
-      padding: 5px 10px;
-      border-radius: 6px;
-      font-size: 11px;
-      color: var(--text-secondary);
+      position: absolute; bottom: 10px; left: 12px; display: flex; gap: 12px;
+      background: var(--bg-panel); border: 1px solid var(--border);
+      padding: 5px 10px; border-radius: 6px; font-size: 11px; color: var(--text-secondary);
     }
-    .legend-item {
-      display: flex;
-      align-items: center;
-      gap: 5px;
-    }
-    .legend-swatch {
-      width: 9px;
-      height: 9px;
-      border-radius: 2px;
-    }
+    .legend-item { display: flex; align-items: center; gap: 5px; }
+    .legend-swatch { width: 9px; height: 9px; border-radius: 2px; }
 
-    /* TABLES */
-    table.noc-table {
-      width: 100%;
-      border-collapse: collapse;
-      font-size: 12px;
+    /* SLIDE-OVER NODE DRAWER */
+    .node-drawer {
+      position: absolute; top: 0; right: 0; width: 330px; height: 100%;
+      background: var(--bg-panel); border-left: 1px solid var(--border);
+      padding: 12px; overflow-y: auto; display: none; z-index: 10;
+      box-shadow: -6px 0 20px rgba(0,0,0,0.3);
     }
+    .node-drawer.open { display: block; }
+
+    table.noc-table { width: 100%; border-collapse: collapse; font-size: 12px; }
     table.noc-table th {
-      text-align: left;
-      padding: 7px 10px;
-      font-size: 10.5px;
-      text-transform: uppercase;
-      letter-spacing: 0.05em;
-      color: var(--text-muted);
-      border-bottom: 1px solid var(--border);
-      background: var(--bg-elevated);
-      position: sticky;
-      top: 0;
+      text-align: left; padding: 7px 10px; font-size: 10.5px; text-transform: uppercase;
+      color: var(--text-muted); border-bottom: 1px solid var(--border); background: var(--bg-elevated);
+      position: sticky; top: 0;
     }
-    table.noc-table td {
-      padding: 7px 10px;
-      border-bottom: 1px solid var(--border-subtle);
-      vertical-align: top;
-    }
-    table.noc-table tr:hover td {
-      background: var(--bg-elevated);
-    }
+    table.noc-table td { padding: 7px 10px; border-bottom: 1px solid var(--border-subtle); vertical-align: top; }
     .badge {
-      display: inline-block;
-      padding: 2px 6px;
-      border-radius: 4px;
-      font-family: 'JetBrains Mono', monospace;
-      font-size: 10.5px;
-      font-weight: 600;
+      display: inline-block; padding: 2px 6px; border-radius: 4px;
+      font-family: 'JetBrains Mono', monospace; font-size: 10.5px; font-weight: 600;
     }
-    .badge.healthy, .badge.PASS, .badge.UP {
-      background: var(--accent-green-bg);
-      color: var(--accent-green);
-    }
-    .badge.critical, .badge.FAIL, .badge.DOWN {
-      background: var(--accent-red-bg);
-      color: var(--accent-red);
-    }
-    .badge.warning, .badge.WRITE, .badge.LOWERLAYERDOWN {
-      background: var(--accent-amber-bg);
-      color: var(--accent-amber);
-    }
-    .badge.info, .badge.READ {
-      background: var(--accent-cyan-bg);
-      color: var(--accent-cyan);
-    }
+    .badge.healthy, .badge.PASS, .badge.UP { background: var(--accent-green-bg); color: var(--accent-green); }
+    .badge.critical, .badge.FAIL, .badge.DOWN { background: var(--accent-red-bg); color: var(--accent-red); }
+    .badge.warning, .badge.WRITE, .badge.LOWERLAYERDOWN { background: var(--accent-amber-bg); color: var(--accent-amber); }
+    .badge.info, .badge.READ { background: var(--accent-cyan-bg); color: var(--accent-cyan); }
 
-    /* RIGHT COLUMN: AI AGENT STREAM & COPILOT */
     .kpi-strip {
-      display: grid;
-      grid-template-columns: repeat(4, 1fr);
-      border-bottom: 1px solid var(--border);
-      background: var(--bg-elevated);
-      flex-shrink: 0;
+      display: grid; grid-template-columns: repeat(4, 1fr);
+      border-bottom: 1px solid var(--border); background: var(--bg-elevated); flex-shrink: 0;
     }
-    .kpi-box {
-      padding: 8px 10px;
-      border-right: 1px solid var(--border);
-      text-align: center;
-    }
+    .kpi-box { padding: 8px 10px; border-right: 1px solid var(--border); text-align: center; }
     .kpi-box:last-child { border-right: none; }
-    .kpi-val {
-      font-family: 'JetBrains Mono', monospace;
-      font-size: 15px;
-      font-weight: 700;
-      color: var(--text-primary);
-    }
-    .kpi-lbl {
-      font-size: 10px;
-      text-transform: uppercase;
-      color: var(--text-muted);
-    }
+    .kpi-val { font-family: 'JetBrains Mono', monospace; font-size: 15px; font-weight: 700; }
+    .kpi-lbl { font-size: 10px; text-transform: uppercase; color: var(--text-muted); }
 
-    .trace-feed {
-      flex: 1;
-      overflow-y: auto;
-      padding: 12px;
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-    }
-    .trace-card {
-      background: var(--bg-elevated);
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      padding: 9px 11px;
-    }
-    .trace-card.final {
-      border-color: var(--accent-green);
-      background: var(--accent-green-bg);
-    }
-    .trace-card.gate {
-      border-color: var(--accent-amber);
-      background: var(--accent-amber-bg);
-    }
-    .trace-head {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      margin-bottom: 5px;
-      font-family: 'JetBrains Mono', monospace;
-      font-size: 11px;
-    }
-    .trace-body {
-      font-family: 'JetBrains Mono', monospace;
-      font-size: 11.5px;
-      color: var(--text-secondary);
-      white-space: pre-wrap;
-      word-break: break-word;
-      max-height: 150px;
-      overflow-y: auto;
-    }
+    .trace-feed { flex: 1; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 8px; }
+    .trace-card { background: var(--bg-elevated); border: 1px solid var(--border); border-radius: 6px; padding: 9px 11px; }
+    .trace-card.final { border-color: var(--accent-green); background: var(--accent-green-bg); }
+    .trace-card.gate { border-color: var(--accent-amber); background: var(--accent-amber-bg); }
+    .trace-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 5px; font-family: 'JetBrains Mono', monospace; font-size: 11px; }
+    .trace-body { font-family: 'JetBrains Mono', monospace; font-size: 11.5px; color: var(--text-secondary); white-space: pre-wrap; word-break: break-word; max-height: 150px; overflow-y: auto; }
 
     .prompt-dock {
-      padding: 10px 12px;
-      border-top: 1px solid var(--border);
-      background: var(--bg-elevated);
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-      flex-shrink: 0;
-    }
-    .prompt-input-row {
-      display: flex;
-      gap: 8px;
+      padding: 10px 12px; border-top: 1px solid var(--border);
+      background: var(--bg-elevated); display: flex; flex-direction: column; gap: 8px; flex-shrink: 0;
     }
     textarea#agent-prompt {
-      flex: 1;
-      background: var(--bg-input);
-      color: var(--text-primary);
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      padding: 8px 10px;
-      font-family: 'Inter', sans-serif;
-      font-size: 12.5px;
-      resize: none;
-      height: 54px;
+      width: 100%; background: var(--bg-input); color: var(--text-primary);
+      border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px;
+      font-family: 'Inter', sans-serif; font-size: 12.5px; resize: none; height: 52px;
     }
-    textarea#agent-prompt:focus {
-      outline: none;
-      border-color: var(--accent-cyan);
-    }
-
-    /* BAR CHARTS IN BENCHMARK VIEW */
-    .bar-track {
-      width: 100%;
-      background: var(--bg-base);
-      height: 8px;
-      border-radius: 4px;
-      overflow: hidden;
-      display: flex;
-    }
+    .bar-track { width: 100%; background: var(--bg-base); height: 8px; border-radius: 4px; overflow: hidden; display: flex; }
     .bar-fill-read { background: var(--accent-cyan); height: 100%; }
     .bar-fill-write { background: var(--accent-amber); height: 100%; }
-
-    @media (max-width: 1180px) {
-      .workspace {
-        grid-template-columns: 260px 1fr 360px;
-      }
-    }
   </style>
 </head>
 <body>
 
-  <!-- TOP COMMAND BAR -->
   <header class="topbar">
     <div class="brand">
       <div class="brand-mark">AI</div>
       <div>
         <div class="brand-title">AION-NOC // Autonomous Network Operations Center</div>
-        <div class="brand-sub">Mininet Data Plane • LangGraph Verification Gate • Ollama (qwen2.5:7b)</div>
+        <div class="brand-sub">L2/L3/L4/QoS Mininet Plane • LangGraph Verification Gate • Ollama (qwen2.5:7b)</div>
       </div>
     </div>
 
@@ -922,19 +683,22 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <option value="branch">Topology 2: Branch Office Unseen (172.16.x.x)</option>
       </select>
 
+      <button class="btn" id="rollback-btn" onclick="rollbackSnapshot()" disabled>Rollback Last AI Change</button>
       <button class="btn" onclick="runQuickPingAudit()">Ping All Hosts</button>
       <button class="btn" onclick="injectScenario('F0')">Reset Clean Network</button>
       <button class="btn" id="theme-toggle-btn" onclick="toggleTheme()">Light Mode</button>
     </div>
   </header>
 
-  <!-- MAIN 3-COLUMN NOC WORKSPACE -->
   <main class="workspace">
 
-    <!-- COLUMN 1: SCENARIO & FAULT INJECTION MATRIX + ACTIVE ALERTS -->
+    <!-- COLUMN 1: 12-SCENARIO FAULT MATRIX & MANAGEMENT PRESETS -->
     <section class="panel">
       <div class="panel-header">
-        <span>Fault Injection & Test Matrix</span>
+        <div class="center-tabs">
+          <button class="tab-btn active" id="left-tab-faults" onclick="switchLeftTab('faults')">Fault Matrix (12)</button>
+          <button class="tab-btn" id="left-tab-mgmt" onclick="switchLeftTab('mgmt')">Management Intents</button>
+        </div>
         <span class="mono" id="active-fault-label">F0</span>
       </div>
       <div class="panel-body">
@@ -971,6 +735,14 @@ HTML_PAGE = r"""<!DOCTYPE html>
             <div class="sc-top"><span class="sc-id">F7 // COMPOUND FAULT</span><span class="sc-tag">L3 + L2 Cascade</span></div>
             <div class="sc-desc">Deletes route 10.0.2.0/24 on r1 AND sets h3-eth0 DOWN.</div>
           </div>
+          <div class="scenario-card" onclick="injectScenario('F8', this)">
+            <div class="sc-top"><span class="sc-id">F8 // L4 FIREWALL ACL</span><span class="sc-tag">iptables DROP</span></div>
+            <div class="sc-desc">Blocks forwarded traffic via iptables DROP rule on router r1.</div>
+          </div>
+          <div class="scenario-card" onclick="injectScenario('F9', this)">
+            <div class="sc-top"><span class="sc-id">F9 // WAN QOS NETEM</span><span class="sc-tag">350ms + 60% Loss</span></div>
+            <div class="sc-desc">Injects severe latency & packet loss via tc netem on r1-eth2.</div>
+          </div>
           <div class="scenario-card" onclick="injectScenario('G1', this)">
             <div class="sc-top"><span class="sc-id">G1 // UNSEEN TOPO</span><span class="sc-tag">172.16.x.x L3</span></div>
             <div class="sc-desc">Branch topology (client1/web1/gwA/gwB): missing return route.</div>
@@ -981,50 +753,71 @@ HTML_PAGE = r"""<!DOCTYPE html>
           </div>
         </div>
 
-        <div style="margin-top: 16px; font-weight: 600; font-size: 11px; text-transform: uppercase; color: var(--text-secondary);">
+        <div class="scenario-grid" id="mgmt-list" style="display: none;">
+          <div class="scenario-card" onclick="setMgmtIntent('Audit the entire network topology, inspect router firewall rules on r1 and r2, and confirm 0% packet loss.')">
+            <div class="sc-top"><span class="sc-id">M1 // SECURITY & HEALTH AUDIT</span><span class="sc-tag">Proactive</span></div>
+            <div class="sc-desc">Audits end-to-end connectivity and verifies no rogue iptables rules exist.</div>
+          </div>
+          <div class="scenario-card" onclick="setMgmtIntent('Reassign host h2 interface h2-eth0 to IP 10.0.1.55/24, ensure its default gateway via 10.0.1.1 is active, and verify ping from h1 to 10.0.1.55.')">
+            <div class="sc-top"><span class="sc-id">M2 // HOST IP MIGRATION</span><span class="sc-tag">IPAM Change</span></div>
+            <div class="sc-desc">Migrates h2 to 10.0.1.55/24, reconciles default route, and verifies reachability.</div>
+          </div>
+          <div class="scenario-card" onclick="setMgmtIntent('Inspect Link QoS queuing disciplines (tc qdisc) on both routers r1 and r2 and verify WAN latency between h1 and 10.0.2.10 is below 10ms.')">
+            <div class="sc-top"><span class="sc-id">M3 // WAN SLA & QOS AUDIT</span><span class="sc-tag">SLA Check</span></div>
+            <div class="sc-desc">Inspects Linux tc qdisc shapers on WAN routers and verifies SLA latency.</div>
+          </div>
+        </div>
+
+        <div style="margin-top: 14px; font-weight: 600; font-size: 11px; text-transform: uppercase; color: var(--text-secondary);">
           Live Kernel Telemetry Alerts
         </div>
         <div class="anomaly-list" id="anomaly-container"></div>
       </div>
     </section>
 
-    <!-- COLUMN 2: INTERACTIVE TOPOLOGY MAP & TELEMETRY / BENCHMARK TABLES -->
+    <!-- COLUMN 2: INTERACTIVE TOPOLOGY MAP + CLICKABLE NODE DRAWER + TABLES -->
     <section class="panel">
       <div class="panel-header">
-        <span>Live Network Topology & State Inspector</span>
+        <span>Live Network Topology (Click Any Node to Inspect / Control)</span>
         <div class="center-tabs">
           <button class="tab-btn active" id="tab-btn-inspector" onclick="switchCenterTab('inspector')">Live Node Inspector</button>
-          <button class="tab-btn" id="tab-btn-benchmarks" onclick="switchCenterTab('benchmarks')">Thesis Benchmark Results (10/10)</button>
+          <button class="tab-btn" id="tab-btn-benchmarks" onclick="switchCenterTab('benchmarks')">Thesis Benchmark Suite (12/12)</button>
         </div>
       </div>
 
-      <!-- INTERACTIVE SVG TOPOLOGY CANVAS -->
       <div class="topology-container">
         <svg id="topo-svg" viewBox="0 0 780 310"></svg>
         <div class="topo-legend">
           <div class="legend-item"><span class="legend-swatch" style="background: var(--accent-green)"></span> UP / Healthy</div>
-          <div class="legend-item"><span class="legend-swatch" style="background: var(--accent-amber)"></span> Route Missing / LowerLayerDown</div>
-          <div class="legend-item"><span class="legend-swatch" style="background: var(--accent-red)"></span> Interface DOWN / Subnet Drift</div>
+          <div class="legend-item"><span class="legend-swatch" style="background: var(--accent-amber)"></span> Route / QoS / LowerLayerDown</div>
+          <div class="legend-item"><span class="legend-swatch" style="background: var(--accent-red)"></span> Link DOWN / IP Drift / ACL Drop</div>
+        </div>
+
+        <!-- CLICKABLE NODE SLIDE-OVER DRAWER -->
+        <div class="node-drawer" id="node-drawer">
+          <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+            <strong class="mono" id="drawer-title" style="font-size:14px;">Node Details</strong>
+            <button class="btn" onclick="closeNodeDrawer()" style="padding:2px 8px;">✕</button>
+          </div>
+          <div id="drawer-content"></div>
         </div>
       </div>
 
-      <!-- TAB 1: LIVE NODE INTERFACES & ROUTING TABLE -->
       <div class="panel-body" id="view-inspector" style="padding: 0;">
         <table class="noc-table">
           <thead>
             <tr>
-              <th style="width: 90px;">Node</th>
-              <th style="width: 95px;">Role</th>
+              <th style="width: 85px;">Node</th>
+              <th style="width: 90px;">Role</th>
               <th style="width: 85px;">Status</th>
-              <th>Interfaces (L2 State & IPv4 CIDR)</th>
-              <th>Kernel Routing Table (ip route)</th>
+              <th>Interfaces (L2 State, IPv4 CIDR & QoS)</th>
+              <th>Kernel Routing Table & L4 Firewall</th>
             </tr>
           </thead>
           <tbody id="node-table-body"></tbody>
         </table>
       </div>
 
-      <!-- TAB 2: THESIS BENCHMARK EVALUATION SUITE -->
       <div class="panel-body" id="view-benchmarks" style="padding: 0; display: none;">
         <table class="noc-table">
           <thead>
@@ -1044,11 +837,14 @@ HTML_PAGE = r"""<!DOCTYPE html>
       </div>
     </section>
 
-    <!-- COLUMN 3: AI AGENT EXECUTION STREAM & NATURAL LANGUAGE COPILOT -->
+    <!-- COLUMN 3: AI AGENT EXECUTION STREAM & RCA REPORT EXPORT -->
     <section class="panel">
       <div class="panel-header">
         <span>Autonomous LangGraph Agent Telemetry</span>
-        <span class="badge info" id="agent-run-badge">IDLE</span>
+        <div style="display:flex; gap:6px; align-items:center;">
+          <button class="btn" id="export-rca-btn" onclick="exportRCAReport()" disabled style="padding:3px 8px; font-size:10.5px;">Export RCA .md</button>
+          <span class="badge info" id="agent-run-badge">IDLE</span>
+        </div>
       </div>
 
       <div class="kpi-strip">
@@ -1064,14 +860,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
             <span class="badge info">READY</span>
             <span>Closed-Loop ReAct + Verification Gate</span>
           </div>
-          <div class="trace-body">Select any fault scenario (F1–F7 or G1–G2) on the left to inject a real network fault into Mininet, then click "Run Autonomous AI Remediation" below to watch the agent diagnose, repair, and verify 0% packet loss live.</div>
+          <div class="trace-body">Select any fault scenario (F1–F9 or G1–G2) on the left—or click any node on the topology map to manually toggle interfaces—then click "Run Autonomous AI Remediation".</div>
         </div>
       </div>
 
       <div class="prompt-dock">
-        <div class="prompt-input-row">
-          <textarea id="agent-prompt">Audit this Mininet network. Determine if it is healthy or fix any issues found.</textarea>
-        </div>
+        <textarea id="agent-prompt">Audit this Mininet network. Determine if it is healthy or fix any issues found.</textarea>
         <div style="display: flex; justify-content: space-between; align-items: center;">
           <span class="mono" style="font-size: 11px; color: var(--text-muted);">Model: qwen2.5:7b (temp=0.0)</span>
           <div style="display: flex; gap: 6px;">
@@ -1086,8 +880,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
   <script>
     let currentSnapshot = null;
+    let lastRCAData = null;
+    let selectedDrawerNode = null;
 
-    // THEME SWITCHER
     function initTheme() {
       const saved = localStorage.getItem('aion_noc_theme') || 'dark';
       document.documentElement.setAttribute('data-theme', saved);
@@ -1102,7 +897,17 @@ HTML_PAGE = r"""<!DOCTYPE html>
       if (currentSnapshot) renderTopologySVG(currentSnapshot);
     }
 
-    // CENTER TAB SWITCHER
+    function switchLeftTab(tab) {
+      document.getElementById('scenario-list').style.display = tab === 'faults' ? 'flex' : 'none';
+      document.getElementById('mgmt-list').style.display = tab === 'mgmt' ? 'flex' : 'none';
+      document.getElementById('left-tab-faults').classList.toggle('active', tab === 'faults');
+      document.getElementById('left-tab-mgmt').classList.toggle('active', tab === 'mgmt');
+    }
+
+    function setMgmtIntent(promptText) {
+      document.getElementById('agent-prompt').value = promptText;
+    }
+
     function switchCenterTab(tab) {
       document.getElementById('view-inspector').style.display = tab === 'inspector' ? 'block' : 'none';
       document.getElementById('view-benchmarks').style.display = tab === 'benchmarks' ? 'block' : 'none';
@@ -1111,7 +916,6 @@ HTML_PAGE = r"""<!DOCTYPE html>
       if (tab === 'benchmarks') loadBenchmarkResults();
     }
 
-    // FETCH & RENDER LIVE NETWORK STATE
     async function refreshState() {
       const res = await fetch('/api/state');
       const snap = await res.json();
@@ -1121,7 +925,6 @@ HTML_PAGE = r"""<!DOCTYPE html>
     function updateUIWithSnapshot(snap) {
       currentSnapshot = snap;
 
-      // Top status pill
       const pill = document.getElementById('global-status-pill');
       const text = document.getElementById('global-status-text');
       pill.className = 'status-pill ' + snap.overall_status;
@@ -1131,34 +934,35 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
       document.getElementById('active-fault-label').textContent = snap.active_fault.split(':')[0];
       document.getElementById('topology-select').value = snap.topology_id;
+      document.getElementById('rollback-btn').disabled = !snap.rollback_available;
 
-      // Left anomaly list
       const anomBox = document.getElementById('anomaly-container');
       if (snap.anomalies.length === 0) {
-        anomBox.innerHTML = `<div class="anomaly-item healthy">All interfaces UP and all routing tables complete.</div>`;
+        anomBox.innerHTML = `<div class="anomaly-item healthy">All interfaces UP, QoS clean, and routing tables complete.</div>`;
       } else {
         anomBox.innerHTML = snap.anomalies.map(a =>
           `<div class="anomaly-item ${a.severity}">[${a.node.toUpperCase()}] ${a.message}</div>`
         ).join('');
       }
 
-      // Node Inspector Table
       const tbody = document.getElementById('node-table-body');
       tbody.innerHTML = snap.nodes.map(n => {
         const intfHtml = n.interfaces.length
           ? n.interfaces.map(i => {
               const stClass = i.state === 'UP' ? 'UP' : (i.state === 'DOWN' ? 'DOWN' : 'LOWERLAYERDOWN');
               const ips = i.ips.length ? i.ips.join(', ') : 'no-ip';
-              return `<div class="mono" style="margin-bottom:3px;"><span class="badge ${stClass}">${i.state}</span> <strong>${i.intf}</strong>: ${ips}</div>`;
+              const qosBadge = i.qdisc ? ` <span class="badge warning">QoS: ${i.qdisc}</span>` : '';
+              return `<div class="mono" style="margin-bottom:3px;"><span class="badge ${stClass}">${i.state}</span> <strong>${i.intf}</strong>: ${ips}${qosBadge}</div>`;
             }).join('')
           : `<span class="mono" style="color:var(--text-muted)">L2 Switch Ports</span>`;
 
+        const fwBadge = n.has_fw_drop ? `<div style="margin-bottom:4px;"><span class="badge critical">IPTABLES DROP ACTIVE</span></div>` : '';
         const routeHtml = n.routes.length
-          ? n.routes.map(r => `<div class="mono" style="font-size:11px; color:var(--text-secondary);">${r}</div>`).join('')
-          : `<span class="mono" style="color:var(--accent-red)">(empty routing table)</span>`;
+          ? fwBadge + n.routes.map(r => `<div class="mono" style="font-size:11px; color:var(--text-secondary);">${r}</div>`).join('')
+          : fwBadge + `<span class="mono" style="color:var(--accent-red)">(empty routing table)</span>`;
 
-        return `<tr>
-          <td class="mono" style="font-weight:700;">${n.id}</td>
+        return `<tr onclick="openNodeDrawer('${n.id}')" style="cursor:pointer;">
+          <td class="mono" style="font-weight:700; color:var(--accent-cyan);">${n.id}</td>
           <td><span class="badge info">${n.role}</span></td>
           <td><span class="badge ${n.status}">${n.status.toUpperCase()}</span></td>
           <td>${intfHtml}</td>
@@ -1167,14 +971,13 @@ HTML_PAGE = r"""<!DOCTYPE html>
       }).join('');
 
       renderTopologySVG(snap);
+      if (selectedDrawerNode) renderDrawerContent(selectedDrawerNode);
     }
 
-    // DYNAMIC SVG TOPOLOGY RENDERER
     function renderTopologySVG(snap) {
       const svg = document.getElementById('topo-svg');
       const isBranch = snap.topology_id === 'branch';
 
-      // Coordinates tailored for Enterprise (h1..h4, s1..s2, r1..r2) and Branch (client1, web1, s3..s4, gwA..gwB)
       const coords = isBranch ? {
         'client1': { x: 95,  y: 155 },
         's3':      { x: 235, y: 155 },
@@ -1204,7 +1007,6 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
       let html = '';
 
-      // Draw Links
       for (const l of snap.links) {
         const p1 = coords[l.source];
         const p2 = coords[l.target];
@@ -1217,14 +1019,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
         html += `<line x1="${p1.x}" y1="${p1.y}" x2="${p2.x}" y2="${p2.y}"
                   stroke="${stroke}" stroke-width="2.5" stroke-dasharray="${dash}" opacity="0.85" />`;
 
-        // Midpoint interface labels
         const mx = (p1.x + p2.x) / 2;
         const my = (p1.y + p2.y) / 2 - 7;
         html += `<text x="${mx}" y="${my}" text-anchor="middle" fill="${colMuted}"
                   font-family="JetBrains Mono" font-size="9.5">${l.source_intf} ↔ ${l.target_intf}</text>`;
       }
 
-      // Draw Nodes
       for (const n of snap.nodes) {
         const pt = coords[n.id];
         if (!pt) continue;
@@ -1237,6 +1037,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
           ? n.interfaces[0].ips[0]
           : (n.role === 'L2-Switch' ? 'L2 Bridge' : '');
 
+        html += `<g class="svg-node" onclick="openNodeDrawer('${n.id}')">`;
         if (n.role === 'Router') {
           html += `<circle cx="${pt.x}" cy="${pt.y}" r="24" fill="${colNodeFill}" stroke="${stroke}" stroke-width="2.5"/>`;
         } else if (n.role === 'L2-Switch') {
@@ -1244,17 +1045,115 @@ HTML_PAGE = r"""<!DOCTYPE html>
         } else {
           html += `<rect x="${pt.x - 26}" y="${pt.y - 20}" width="52" height="40" rx="7" fill="${colNodeFill}" stroke="${stroke}" stroke-width="2.5"/>`;
         }
-
+        if (n.has_fw_drop) {
+          html += `<circle cx="${pt.x + 18}" cy="${pt.y - 18}" r="7" fill="${colRed}" />
+                   <text x="${pt.x + 18}" y="${pt.y - 15}" text-anchor="middle" fill="#fff" font-size="9" font-weight="700">!</text>`;
+        }
         html += `<text x="${pt.x}" y="${pt.y + 4}" text-anchor="middle" fill="${colText}"
                   font-family="JetBrains Mono" font-weight="700" font-size="12">${n.id}</text>`;
         html += `<text x="${pt.x}" y="${pt.y + 38}" text-anchor="middle" fill="${colMuted}"
                   font-family="JetBrains Mono" font-size="10">${ipLabel}</text>`;
+        html += `</g>`;
       }
 
       svg.innerHTML = html;
     }
 
-    // INJECT FAULT SCENARIO
+    function openNodeDrawer(nodeId) {
+      selectedDrawerNode = nodeId;
+      document.getElementById('node-drawer').classList.add('open');
+      renderDrawerContent(nodeId);
+    }
+
+    function closeNodeDrawer() {
+      selectedDrawerNode = null;
+      document.getElementById('node-drawer').classList.remove('open');
+    }
+
+    function renderDrawerContent(nodeId) {
+      if (!currentSnapshot) return;
+      const node = currentSnapshot.nodes.find(n => n.id === nodeId);
+      if (!node) return;
+      document.getElementById('drawer-title').textContent = `Node: ${node.id} (${node.role})`;
+
+      const intfHtml = node.interfaces.length
+        ? node.interfaces.map(i => {
+            const nextState = i.state === 'DOWN' ? 'up' : 'down';
+            const btnLabel = i.state === 'DOWN' ? 'Set UP' : 'Set DOWN';
+            return `<div style="padding:6px; border:1px solid var(--border); border-radius:6px; margin-bottom:6px;">
+              <div style="display:flex; justify-content:space-between; align-items:center;">
+                <span class="mono"><strong>${i.intf}</strong> <span class="badge ${i.state === 'UP' ? 'UP' : 'DOWN'}">${i.state}</span></span>
+                <button class="btn" style="padding:2px 7px; font-size:10.5px;" onclick="toggleNodeIntf('${node.id}', '${i.intf}', '${nextState}')">${btnLabel}</button>
+              </div>
+              <div class="mono" style="font-size:11px; color:var(--text-secondary); margin-top:4px;">IP: ${i.ips.join(', ') || 'none'}</div>
+              ${i.qdisc ? `<div class="mono" style="font-size:10.5px; color:var(--accent-amber);">QoS: ${i.qdisc}</div>` : ''}
+            </div>`;
+          }).join('')
+        : `<div class="mono" style="color:var(--text-muted)">Unmanaged L2 Switch</div>`;
+
+      const routesHtml = node.routes.map(r => `<div class="mono" style="font-size:11px;">${r}</div>`).join('') || '(empty)';
+      const fwHtml = node.firewall.map(f => `<div class="mono" style="font-size:10.5px;">${f}</div>`).join('') || '(none)';
+
+      document.getElementById('drawer-content').innerHTML = `
+        <div style="font-size:11px; font-weight:600; text-transform:uppercase; color:var(--text-secondary); margin-bottom:6px;">Interfaces & Manual Control</div>
+        ${intfHtml}
+        <div style="font-size:11px; font-weight:600; text-transform:uppercase; color:var(--text-secondary); margin:10px 0 4px;">Routing Table</div>
+        <div style="padding:6px; background:var(--bg-elevated); border-radius:6px;">${routesHtml}</div>
+        <div style="font-size:11px; font-weight:600; text-transform:uppercase; color:var(--text-secondary); margin:10px 0 4px;">iptables Firewall Policy</div>
+        <div style="padding:6px; background:var(--bg-elevated); border-radius:6px;">${fwHtml}</div>
+      `;
+    }
+
+    async function toggleNodeIntf(node, intf, state) {
+      const res = await fetch('/api/node/interface', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ node, interface: intf, state })
+      });
+      if (res.ok) {
+        const snap = await res.json();
+        updateUIWithSnapshot(snap);
+      }
+    }
+
+    async function rollbackSnapshot() {
+      const res = await fetch('/api/rollback', { method: 'POST' });
+      const data = await res.json();
+      updateUIWithSnapshot(data.snapshot);
+      const feed = document.getElementById('trace-feed');
+      feed.insertAdjacentHTML('beforeend', `
+        <div class="trace-card gate">
+          <div class="trace-head"><span class="badge warning">CONFIGURATION ROLLBACK</span><span>State Restored</span></div>
+          <div class="trace-body">${data.message}</div>
+        </div>
+      `);
+      feed.scrollTop = feed.scrollHeight;
+    }
+
+    function exportRCAReport() {
+      if (!lastRCAData) return;
+      const r = lastRCAData;
+      let md = `# AION-NOC Incident Root Cause Analysis (RCA) Report\n\n`;
+      md += `- **Timestamp:** ${r.timestamp}\n`;
+      md += `- **Active Scenario:** ${r.scenario}\n`;
+      md += `- **Operator Intent:** ${r.prompt}\n`;
+      md += `- **Metrics:** ${r.turns} Reasoning Turns (${r.reads} Reads, ${r.writes} Writes) | **MTTR:** ${r.elapsed}s\n\n`;
+      md += `## Tool Execution Timeline\n\n`;
+      for (const s of r.steps) {
+        md += `### Turn ${s.turn} [${s.category}] — \`${s.tool}\` (${s.elapsed}s)\n`;
+        md += `- **Arguments:** \`${JSON.stringify(s.args)}\`\n`;
+        md += `\`\`\`text\n${s.output}\n\`\`\`\n\n`;
+      }
+      md += `## Final Agent Resolution Summary\n\n${r.summary}\n`;
+
+      const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `AION_NOC_RCA_Report_${Date.now()}.md`;
+      a.click();
+    }
+
     async function injectScenario(scId, cardEl) {
       if (cardEl) {
         document.querySelectorAll('.scenario-card').forEach(c => c.classList.remove('active'));
@@ -1308,7 +1207,6 @@ HTML_PAGE = r"""<!DOCTYPE html>
       document.getElementById('kpi-time').textContent = '0.0s';
     }
 
-    // STREAM AUTONOMOUS AGENT EXECUTION
     async function startAgentStream() {
       const prompt = document.getElementById('agent-prompt').value.trim();
       if (!prompt) return;
@@ -1359,7 +1257,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
               document.getElementById('kpi-time').textContent = evt.elapsed + 's';
 
               feed.insertAdjacentHTML('beforeend', `
-                <div class="trace-card" id="turn-card-${evt.turn}">
+                <div class="trace-card">
                   <div class="trace-head">
                     <span><span class="badge ${evt.category}">${evt.category}</span> Turn ${evt.turn}: <strong>${evt.tool}</strong></span>
                     <span>${evt.elapsed}s</span>
@@ -1384,6 +1282,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
               `);
             } else if (evt.type === 'final_summary') {
               if (evt.snapshot) updateUIWithSnapshot(evt.snapshot);
+              if (evt.rca) {
+                lastRCAData = evt.rca;
+                document.getElementById('export-rca-btn').disabled = false;
+              }
               document.getElementById('kpi-time').textContent = evt.elapsed + 's';
               feed.insertAdjacentHTML('beforeend', `
                 <div class="trace-card final">
@@ -1405,13 +1307,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
       }
     }
 
-    // LOAD BENCHMARK CSV RESULTS
     async function loadBenchmarkResults() {
       const res = await fetch('/api/benchmarks');
       const data = await res.json();
       const tbody = document.getElementById('benchmark-table-body');
       if (!data.results || data.results.length === 0) {
-        tbody.innerHTML = `<tr><td colspan="8" class="mono">No benchmark_results.csv found yet. Run experiments/run_benchmarks.py first.</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="8" class="mono">No benchmark_results.csv found yet.</td></tr>`;
         return;
       }
       tbody.innerHTML = data.results.map(r => {

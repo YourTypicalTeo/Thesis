@@ -1,6 +1,7 @@
 import ipaddress
+import re
 import threading
-from typing import Dict, List, Literal, Optional, Tuple
+from typing import Any, Dict, List, Literal, Optional, Tuple
 from langchain_core.tools import tool
 
 NET = None
@@ -8,7 +9,7 @@ CMD_LOCK = threading.Lock()
 
 
 class TroubleshootingMemory:
-    """Tracks executed actions and prevents infinite tool loops without solving faults for the agent."""
+    """Tracks executed actions, prevents infinite tool loops, and stores pre-change rollback snapshots."""
 
     def __init__(self):
         self.reset()
@@ -22,8 +23,11 @@ class TroubleshootingMemory:
         self.active_src: str = ""
         self.active_dst: str = ""
         self.consecutive_pings: int = 0
+        self.last_snapshot: Optional[Dict[str, Any]] = None
 
     def record_write(self, sig: str, description: str):
+        if self.last_snapshot is None and NET is not None:
+            self.last_snapshot = _capture_raw_snapshot()
         self.state_epoch += 1
         self.successful_writes.add(sig)
         self.write_log.append(description)
@@ -36,6 +40,57 @@ MEMORY = TroubleshootingMemory()
 def reset_agent_memory():
     """Resets agent working memory before a new scenario or topology."""
     MEMORY.reset()
+
+
+# =====================================================================
+# CONFIGURATION SNAPSHOT & ROLLBACK ENGINE
+# =====================================================================
+
+def _capture_raw_snapshot() -> Dict[str, Any]:
+    """Captures L2/L3/L4/QoS state across all non-switch nodes for 1-click Rollback."""
+    snap: Dict[str, Any] = {}
+    if not NET:
+        return snap
+    for h in NET.hosts:
+        if _get_node_role(h.name) == "L2-Switch":
+            continue
+        intfs = _parse_node_interfaces(h.name)
+        routes = [
+            line.strip()
+            for line in h.cmd("ip -c=never route show").splitlines()
+            if line.strip() and "proto kernel" not in line
+        ]
+        ipt = h.cmd("iptables-save").strip()
+        snap[h.name] = {"intfs": intfs, "routes": routes, "iptables": ipt}
+    return snap
+
+
+def restore_last_snapshot() -> Tuple[bool, str]:
+    """Restores the network configuration to the state captured right before the agent's last write."""
+    if not NET or not MEMORY.last_snapshot:
+        return False, "No configuration snapshot available to rollback."
+    with CMD_LOCK:
+        for node_name, data in MEMORY.last_snapshot.items():
+            if node_name not in NET:
+                continue
+            node = NET[node_name]
+            for info in data["intfs"]:
+                intf = info["intf"]
+                node.cmd(f"tc qdisc del dev {intf} root 2>/dev/null")
+                node.cmd(f"ip addr flush dev {intf}")
+                for cidr in info["ips"]:
+                    node.cmd(f"ip addr add {cidr} dev {intf}")
+                st = "down" if info["state"] == "DOWN" else "up"
+                node.cmd(f"ip link set dev {intf} {st}")
+            node.cmd("ip route flush table main")
+            for info in data["intfs"]:
+                if info["state"] != "DOWN":
+                    node.cmd(f"ip link set dev {info['intf']} down && ip link set dev {info['intf']} up")
+            for r in data["routes"]:
+                node.cmd(f"ip route replace {r}")
+            node.cmd("iptables -F")
+    MEMORY.reset()
+    return True, "Successfully rolled back network state to pre-remediation snapshot."
 
 
 # =====================================================================
@@ -63,7 +118,7 @@ def _get_peer_map() -> Dict[str, Tuple[str, str]]:
     return peer_map
 
 
-def _parse_node_interfaces(node_name: str) -> List[Dict[str, str]]:
+def _parse_node_interfaces(node_name: str) -> List[Dict[str, Any]]:
     link_out = NET[node_name].cmd("ip -c=never -br link show").strip()
     addr_out = NET[node_name].cmd("ip -c=never -br addr show").strip()
 
@@ -81,14 +136,27 @@ def _parse_node_interfaces(node_name: str) -> List[Dict[str, str]]:
         if not parts or parts[0] == "lo":
             continue
         intf = parts[0].split("@")[0]
+        qdisc_out = NET[node_name].cmd(f"tc qdisc show dev {intf}").strip()
+        has_netem = "netem" in qdisc_out
         intfs.append({
             "node": node_name,
             "intf": intf,
             "state": parts[1],
             "flags": parts[2] if len(parts) > 2 else "",
             "ips": addr_map.get(intf, []),
+            "qdisc": qdisc_out if has_netem else "",
         })
     return intfs
+
+
+def _has_firewall_drops(node_name: str) -> List[str]:
+    """Checks if iptables on node_name contains active DROP or REJECT rules."""
+    out = NET[node_name].cmd("iptables -S").strip()
+    drops = []
+    for line in out.splitlines():
+        if ("-j DROP" in line or "-j REJECT" in line) and not line.startswith("-P"):
+            drops.append(line.strip())
+    return drops
 
 
 def _find_lan_segment_peers(node_name: str, intf_name: str) -> List[Tuple[str, str]]:
@@ -146,7 +214,6 @@ def _find_router_next_hop(src_router: str, dst_router: str) -> Optional[str]:
 
 
 def _get_missing_router_routes(router_name: str) -> List[Tuple[str, str, str]]:
-    """Checks if a router is missing routes to subnets attached to neighbor routers."""
     if _get_node_role(router_name) != "Router":
         return []
     routes = NET[router_name].cmd("ip -c=never route show").strip()
@@ -170,22 +237,20 @@ def _get_missing_router_routes(router_name: str) -> List[Tuple[str, str, str]]:
 
 
 def _analyze_bidirectional_path(src_node: str, dst_ip: str) -> str:
-    """
-    Used by the Verification Gate if the agent stops prematurely before resolving all faults.
-    Identifies which node along the path still has an unresolved anomaly.
-    """
+    """Used by the Verification Gate if the agent stops prematurely before resolving all faults."""
     anomalies = []
-    # Check source node
     src_intfs = _parse_node_interfaces(src_node)
     for i in src_intfs:
         if i["state"] == "DOWN":
             anomalies.append(f"Interface '{src_node}:{i['intf']}' is still DOWN.")
+        if i.get("qdisc"):
+            anomalies.append(f"Interface '{src_node}:{i['intf']}' has active tc netem impairment ({i['qdisc']}).")
         expected_net = _infer_expected_subnet(src_node, i["intf"])
         if i["ips"] and expected_net:
             curr_iface = ipaddress.ip_interface(i["ips"][0])
             if curr_iface.network != expected_net:
                 anomalies.append(
-                    f"Host '{src_node}' interface '{i['intf']}' still has wrong subnet IP '{i['ips'][0]}' (expected subnet '{expected_net}')."
+                    f"Host '{src_node}' interface '{i['intf']}' still has wrong subnet IP '{i['ips'][0]}' (expected '{expected_net}')."
                 )
     if _get_node_role(src_node) == "End-Host":
         routes = NET[src_node].cmd("ip -c=never route show").strip()
@@ -193,15 +258,22 @@ def _analyze_bidirectional_path(src_node: str, dst_ip: str) -> str:
             gw = _find_gateway_ip(src_node, src_intfs[0]["intf"])
             anomalies.append(f"Host '{src_node}' is still missing `default via {gw}`.")
 
-    # Check routers
     for r in [h.name for h in NET.hosts if _get_node_role(h.name) == "Router"]:
         for i in _parse_node_interfaces(r):
             if i["state"] == "DOWN":
                 anomalies.append(f"Router '{r}' interface '{i['intf']}' is still DOWN.")
+            if i.get("qdisc"):
+                anomalies.append(
+                    f"Router '{r}' interface '{i['intf']}' has active QoS netem impairment ({i['qdisc']}). Call `reset_link_qos(node='{r}', interface='{i['intf']}')`."
+                )
         for m_net, nh, owner_r in _get_missing_router_routes(r):
             anomalies.append(f"Router '{r}' is still missing route to '{m_net}' via '{nh}' (on '{owner_r}').")
+        fw_drops = _has_firewall_drops(r)
+        if fw_drops:
+            anomalies.append(
+                f"Router '{r}' has active iptables DROP rules ({fw_drops}). Call `manage_firewall_rule(node='{r}', action='flush')`."
+            )
 
-    # Check destination host
     for h in NET.hosts:
         if _get_node_role(h.name) == "L2-Switch":
             continue
@@ -213,7 +285,7 @@ def _analyze_bidirectional_path(src_node: str, dst_ip: str) -> str:
 
 
 # =====================================================================
-# DIAGNOSTIC & REMEDIATION TOOLS (NO HIDDEN AUTO-FIXES)
+# DIAGNOSTIC & REMEDIATION TOOLS (L2, L3, L4 FIREWALL & QOS)
 # =====================================================================
 
 @tool
@@ -236,7 +308,7 @@ def get_topology_summary() -> str:
 
 @tool
 def run_ping(src_node: str, dst_ip: str) -> str:
-    """Runs an ICMP ping from src_node to dst_ip. Does not automatically inspect remote nodes."""
+    """Runs an ICMP ping from src_node to dst_ip and checks for packet loss and high RTT latency."""
     if not NET or src_node not in NET:
         return f"Error: Source node '{src_node}' does not exist."
     MEMORY.turn_count += 1
@@ -244,12 +316,19 @@ def run_ping(src_node: str, dst_ip: str) -> str:
     MEMORY.active_dst = dst_ip
 
     with CMD_LOCK:
-        output = NET[src_node].cmd(f"ping -c 2 -W 1 {dst_ip}").strip()
-        if " 0% packet loss" in output:
+        output = NET[src_node].cmd(f"ping -c 4 -i 0.2 -W 1 {dst_ip}").strip()
+        loss_match = re.search(r"(\d+)% packet loss", output)
+        loss_pct = int(loss_match.group(1)) if loss_match else 100
+
+        # Check average RTT if any packets returned
+        rtt_match = re.search(r"rtt min/avg/max/mdev = [\d\.]+/([\d\.]+)/", output)
+        avg_rtt = float(rtt_match.group(1)) if rtt_match else 0.0
+
+        if loss_pct == 0 and avg_rtt < 100.0:
             MEMORY.consecutive_pings = 0
             return (
-                f"Ping {src_node} -> {dst_ip} SUCCEEDED (0% packet loss)!\n{output}\n"
-                f"[VERIFIED: 0% packet loss achieved. Stop calling tools and write your final summary.]"
+                f"Ping {src_node} -> {dst_ip} SUCCEEDED (0% packet loss, avg RTT={avg_rtt:.2f}ms)!\n{output}\n"
+                f"[VERIFIED: Healthy connectivity achieved. Stop calling tools and write your final summary.]"
             )
 
         MEMORY.consecutive_pings += 1
@@ -262,25 +341,29 @@ def run_ping(src_node: str, dst_ip: str) -> str:
                 if any(cidr.split("/")[0] == dst_ip for cidr in i["ips"]):
                     target_host = h.name
 
-        # Check if target_host is on the exact same LAN switch as src_node
+        if (0 < loss_pct < 100) or avg_rtt >= 100.0:
+            return (
+                f"Ping {src_node} -> {dst_ip} DEGRADED (Packet Loss={loss_pct}%, Avg RTT={avg_rtt:.1f}ms):\n{output}\n"
+                f"[QOS DEGRADATION DETECTED]: High latency or partial packet loss indicates a traffic control (tc netem) impairment! "
+                f"Call `inspect_link_qos` on routers {routers} to locate and clear the impaired interface."
+            )
+
         src_intfs = _parse_node_interfaces(src_node)
         same_lan_peers = [p[0] for i in src_intfs for p in _find_lan_segment_peers(src_node, i["intf"])]
         if target_host and target_host in same_lan_peers:
             guidance = (
-                f"'{src_node}' and '{target_host}' ({dst_ip}) are on the same local LAN switch (no routers involved). "
+                f"'{src_node}' and '{target_host}' ({dst_ip}) are on the same local LAN switch. "
                 f"Inspect `get_node_interfaces` on '{src_node}' and '{target_host}'."
             )
         else:
+            inspected = {k[1] for k in MEMORY.read_cache.keys() if k[0] == "get_node_interfaces"}
+            candidates = [n for n in ([src_node] + routers + ([target_host] if target_host else [])) if n]
+            uninspected = [n for n in candidates if n not in inspected]
+            uninspected_hint = f" Uninspected nodes: {uninspected}." if uninspected else ""
             guidance = (
-                f"Cross-subnet path involves source '{src_node}', routers {routers}, and destination '{target_host or dst_ip}'. "
-                f"Inspect nodes step-by-step with `get_node_interfaces` and `get_routing_table`. "
-                f"IMPORTANT: As soon as you find an Anomaly on ANY node, fix it IMMEDIATELY before inspecting other nodes!"
-            )
-
-        if MEMORY.consecutive_pings >= 2:
-            guidance = (
-                f"[ANTI-LOOP WARNING]: Do NOT call `run_ping` twice in a row without applying a fix! "
-                f"Inspect `get_node_interfaces` or `get_routing_table` on '{src_node}', {routers}, or '{target_host}'."
+                f"Cross-subnet path involves source '{src_node}', routers {routers}, and destination '{target_host or dst_ip}'.{uninspected_hint} "
+                f"Inspect `get_node_interfaces` and `get_routing_table` (and `get_firewall_rules` if links and routes are healthy). "
+                f"IMPORTANT: As soon as you find an Anomaly on ANY node, fix it IMMEDIATELY!"
             )
 
         return f"Ping {src_node} -> {dst_ip} FAILED:\n{output}\n[DIAGNOSTIC GUIDANCE]: {guidance}"
@@ -299,7 +382,7 @@ def run_traceroute(src_node: str, dst_ip: str) -> str:
 
 @tool
 def get_node_interfaces(node: str) -> str:
-    """Inspects Layer-2 link states, Layer-3 IPs, and directly connected LLDP neighbor information on a node."""
+    """Inspects Layer-2 link states, Layer-3 IPs, QoS impairments, and LLDP neighbors on a node."""
     if not NET or node not in NET:
         return f"Error: Node '{node}' does not exist."
     if _get_node_role(node) == "L2-Switch":
@@ -309,8 +392,7 @@ def get_node_interfaces(node: str) -> str:
     cache_key = ("get_node_interfaces", node, MEMORY.state_epoch)
     if cache_key in MEMORY.read_cache:
         return (
-            f"[ANTI-LOOP NOTICE]: You already inspected interfaces on '{node}' in this state. "
-            f"If an Anomaly is listed below, fix it now; otherwise inspect a different node or routing table:\n"
+            f"[ANTI-LOOP NOTICE]: You already inspected interfaces on '{node}' in this state:\n"
             + MEMORY.read_cache[cache_key]
         )
 
@@ -324,17 +406,24 @@ def get_node_interfaces(node: str) -> str:
             peer = peer_map.get(f"{node}:{i['intf']}")
             peer_str = f" (connected to {peer[0]}:{peer[1]})" if peer else ""
             ips = ", ".join(i["ips"]) if i["ips"] else "no-ip"
-            lines.append(f"- {i['intf']}{peer_str}: state={i['state']} | ip={ips}")
+            qdisc_str = f" | QoS={i['qdisc']}" if i.get("qdisc") else ""
+            lines.append(f"- {i['intf']}{peer_str}: state={i['state']} | ip={ips}{qdisc_str}")
 
             if i["state"] == "DOWN":
                 observations.append(
                     f"Anomaly: Interface '{i['intf']}' on '{node}' is administratively DOWN! "
-                    f"Fix it NOW using `set_interface_state(node='{node}', interface='{i['intf']}', state='up')` before inspecting other nodes."
+                    f"Fix it NOW using `set_interface_state(node='{node}', interface='{i['intf']}', state='up')`."
                 )
             elif "LOWERLAYERDOWN" in i["state"] and peer:
                 observations.append(
                     f"Link Notice: '{node}:{i['intf']}' is LOWERLAYERDOWN because its peer '{peer[0]}:{peer[1]}' is DOWN. "
                     f"Inspect or bring UP '{peer[0]}:{peer[1]}'."
+                )
+
+            if i.get("qdisc"):
+                observations.append(
+                    f"Anomaly: Interface '{i['intf']}' on '{node}' has active QoS netem impairment ({i['qdisc']}) causing packet loss/latency! "
+                    f"Fix it NOW using `reset_link_qos(node='{node}', interface='{i['intf']}')`."
                 )
 
             expected_net = _infer_expected_subnet(node, i["intf"])
@@ -346,7 +435,7 @@ def get_node_interfaces(node: str) -> str:
                     suggested_cidr = f"{expected_net.network_address + host_id}/{expected_net.prefixlen}"
                     observations.append(
                         f"Anomaly: '{node}:{i['intf']}' has IP '{i['ips'][0]}', which does not match its LAN subnet '{expected_net}' (gateway {gw_ip}). "
-                        f"Fix it NOW using `configure_interface_ip(node='{node}', interface='{i['intf']}', ip_cidr='{suggested_cidr}')` before inspecting other nodes!"
+                        f"Fix it NOW using `configure_interface_ip(node='{node}', interface='{i['intf']}', ip_cidr='{suggested_cidr}')`!"
                     )
 
         obs_str = ("\n" + "\n".join(observations)) if observations else "\n[STATUS OK]: All interfaces on this node are UP and subnet-aligned."
@@ -357,7 +446,7 @@ def get_node_interfaces(node: str) -> str:
 
 @tool
 def get_routing_table(node: str) -> str:
-    """Inspects the IPv4 routing table and LLDP neighbor gateway/transit IPs for a node."""
+    """Inspects the IPv4 routing table, LLDP neighbor gateway/transit IPs, and active firewall drops on a node."""
     if not NET or node not in NET:
         return f"Error: Node '{node}' does not exist."
     if _get_node_role(node) == "L2-Switch":
@@ -367,8 +456,7 @@ def get_routing_table(node: str) -> str:
     cache_key = ("get_routing_table", node, MEMORY.state_epoch)
     if cache_key in MEMORY.read_cache:
         return (
-            f"[ANTI-LOOP NOTICE]: You already inspected the routing table on '{node}' in this state. "
-            f"If an Anomaly is listed below, fix it NOW with `manage_route`; otherwise inspect another node:\n"
+            f"[ANTI-LOOP NOTICE]: You already inspected the routing table on '{node}' in this state:\n"
             + MEMORY.read_cache[cache_key]
         )
 
@@ -419,11 +507,116 @@ def get_routing_table(node: str) -> str:
                     f"Fix it NOW using `manage_route(node='{node}', action='add', dest_cidr='{missing_net}', next_hop_ip='{nh_ip}')`."
                 )
 
+            fw_drops = _has_firewall_drops(node)
+            if fw_drops:
+                anomalies.append(
+                    f"Anomaly: Router '{node}' has active iptables firewall DROP rule(s): {fw_drops}! "
+                    f"Inspect `get_firewall_rules(node='{node}')` or clear with `manage_firewall_rule(node='{node}', action='flush')`."
+                )
+
         info_block = ("\n--- Neighbor & Link Context ---\n" + "\n".join(neighbor_info)) if neighbor_info else ""
         anom_block = ("\n" + "\n".join(anomalies)) if anomalies else "\n[ROUTING STATUS OK]: No missing routes on this node."
         res = f"=== Routing Table on {node} ({role}) ===\n{routes if routes else '(empty)'}{info_block}{anom_block}"
         MEMORY.read_cache[cache_key] = res
         return res
+
+
+@tool
+def get_firewall_rules(node: str) -> str:
+    """Inspects Layer-4 iptables firewall filter rules (INPUT, FORWARD, OUTPUT) on a node."""
+    if not NET or node not in NET:
+        return f"Error: Node '{node}' does not exist."
+    if _get_node_role(node) == "L2-Switch":
+        return f"[REJECTED]: '{node}' is an L2-Switch."
+
+    MEMORY.turn_count += 1
+    with CMD_LOCK:
+        rules = NET[node].cmd("iptables -S").strip()
+        drops = _has_firewall_drops(node)
+        if drops:
+            return (
+                f"=== Firewall Rules on {node} ===\n{rules}\n"
+                f"Anomaly: Blocking firewall rule(s) detected on '{node}': {drops}. "
+                f"Fix it NOW by calling `manage_firewall_rule(node='{node}', action='flush')`!"
+            )
+        return f"=== Firewall Rules on {node} ===\n{rules}\n[STATUS OK]: No blocking firewall rules on '{node}'."
+
+
+@tool
+def manage_firewall_rule(node: str, action: Literal["flush", "allow_all"]) -> str:
+    """Flushes blocking iptables firewall rules on a router or host to restore blocked traffic."""
+    if not NET or node not in NET:
+        return f"Error: Node '{node}' does not exist."
+    if _get_node_role(node) == "L2-Switch":
+        return f"[REJECTED]: '{node}' is an L2-Switch."
+
+    MEMORY.turn_count += 1
+    sig = f"fw_flush:{node}"
+    if sig in MEMORY.successful_writes:
+        return f"[ANTI-LOOP BLOCK]: Firewall rules on '{node}' were already flushed. Call `run_ping` now!"
+
+    with CMD_LOCK:
+        NET[node].cmd("iptables -F")
+        NET[node].cmd("iptables -P INPUT ACCEPT && iptables -P FORWARD ACCEPT && iptables -P OUTPUT ACCEPT")
+        MEMORY.record_write(sig, f"Flushed iptables firewall rules on {node}")
+        rules = NET[node].cmd("iptables -S").strip()
+
+    return (
+        f"Flushed blocking iptables rules on '{node}'.\nCurrent rules:\n{rules}\n"
+        f"Now call `run_ping(src_node='{MEMORY.active_src}', dst_ip='{MEMORY.active_dst}')` to verify connectivity!"
+    )
+
+
+@tool
+def inspect_link_qos(node: str, interface: str = "") -> str:
+    """Inspects Linux Traffic Control (tc qdisc) queuing disciplines on a node's interfaces for latency or packet loss rules."""
+    if not NET or node not in NET:
+        return f"Error: Node '{node}' does not exist."
+    if _get_node_role(node) == "L2-Switch":
+        return f"[REJECTED]: '{node}' is an L2-Switch."
+
+    MEMORY.turn_count += 1
+    with CMD_LOCK:
+        intfs = _parse_node_interfaces(node)
+        lines = []
+        anomalies = []
+        for i in intfs:
+            if interface and i["intf"] != interface:
+                continue
+            q_out = NET[node].cmd(f"tc qdisc show dev {i['intf']}").strip()
+            lines.append(f"- {node}:{i['intf']}: {q_out}")
+            if "netem" in q_out:
+                anomalies.append(
+                    f"Anomaly: Interface '{i['intf']}' on '{node}' has an active `tc netem` impairment ({q_out})! "
+                    f"Fix it NOW using `reset_link_qos(node='{node}', interface='{i['intf']}')`."
+                )
+        anom_str = ("\n" + "\n".join(anomalies)) if anomalies else "\n[QOS STATUS OK]: No artificial delay/loss qdiscs on this node."
+        return f"=== Link QoS (tc qdisc) on {node} ===\n" + "\n".join(lines) + anom_str
+
+
+@tool
+def reset_link_qos(node: str, interface: str) -> str:
+    """Removes artificial tc netem delay, jitter, or packet-loss impairments from an interface."""
+    if not NET or node not in NET:
+        return f"Error: Node '{node}' does not exist."
+    if _get_node_role(node) == "L2-Switch":
+        return f"[REJECTED]: '{node}' is an L2-Switch."
+
+    MEMORY.turn_count += 1
+    clean_intf = interface.split("@")[0].strip()
+    sig = f"qos_reset:{node}:{clean_intf}"
+    if sig in MEMORY.successful_writes:
+        return f"[ANTI-LOOP BLOCK]: QoS on '{node}:{clean_intf}' was already reset. Call `run_ping` now!"
+
+    with CMD_LOCK:
+        NET[node].cmd(f"tc qdisc del dev {clean_intf} root 2>/dev/null")
+        MEMORY.record_write(sig, f"Cleared tc netem QoS impairment on {node}:{clean_intf}")
+        q_out = NET[node].cmd(f"tc qdisc show dev {clean_intf}").strip()
+
+    return (
+        f"Cleared tc netem impairment on '{node}:{clean_intf}'.\nCurrent qdisc: {q_out}\n"
+        f"Now call `run_ping(src_node='{MEMORY.active_src}', dst_ip='{MEMORY.active_dst}')` to verify low latency and 0% packet loss!"
+    )
 
 
 @tool
@@ -501,10 +694,7 @@ def configure_interface_ip(node: str, interface: str, ip_cidr: str) -> str:
     with CMD_LOCK:
         curr_addrs = NET[node].cmd(f"ip -c=never -br addr show dev {clean_intf}").strip()
         if ip_cidr in curr_addrs:
-            return (
-                f"[ANTI-LOOP BLOCK]: Interface '{node}:{clean_intf}' ALREADY has IP '{ip_cidr}' configured! "
-                f"Do not flush or reconfigure it."
-            )
+            return f"[ANTI-LOOP BLOCK]: Interface '{node}:{clean_intf}' ALREADY has IP '{ip_cidr}' configured!"
 
         expected_net = _infer_expected_subnet(node, clean_intf)
         if expected_net and new_iface.network != expected_net:
@@ -585,7 +775,6 @@ def manage_route(
                     f"Valid peer router transit IP(s): {sorted(valid_hops)}."
                 )
 
-        # Reject redundant route writes if the exact route is already active in the kernel
         for line in existing_routes.splitlines():
             if line.startswith(target) and f"via {hop_ip}" in line:
                 return (
@@ -635,7 +824,11 @@ AGENT_TOOLS = [
     run_traceroute,
     get_node_interfaces,
     get_routing_table,
+    get_firewall_rules,
+    inspect_link_qos,
     set_interface_state,
     configure_interface_ip,
     manage_route,
+    manage_firewall_rule,
+    reset_link_qos,
 ]
