@@ -24,7 +24,7 @@ from agent.network_agent import build_network_agent
 from experiments.fault_injector import BENCHMARK_SCENARIOS, inject_fault
 from experiments.run_benchmarks import build_branch_office_topology
 from topologies.multi_router_topo import build_multi_router_network
-
+from experiments.run_benchmarks import build_branch_office_topology, build_three_router_core_topology
 WRITE_TOOLS = {
     "set_interface_state",
     "configure_interface_ip",
@@ -50,6 +50,12 @@ def _start_topology(topo_id: str, branch_fault: str = "healthy"):
     if topo_id == "branch":
         net_tools.NET = build_branch_office_topology(branch_fault)
         STATE["topology_id"] = "branch"
+    elif topo_id == "core3":
+        net_tools.NET = build_three_router_core_topology()
+        if branch_fault == "healthy":
+            # Restore the deleted route on rtr2 if loading healthy 3-router core
+            net_tools.NET["rtr2"].cmd("ip route replace 192.168.30.0/24 via 10.10.2.2")
+        STATE["topology_id"] = "core3"
     else:
         net_tools.NET = build_multi_router_network()
         STATE["topology_id"] = "enterprise"
@@ -277,6 +283,10 @@ def api_inject_fault(req: FaultRequest):
         _start_topology("branch", branch_mode)
         STATE["active_fault"] = f"{sc_id} ({branch_mode})"
         prompt = "Host client1 (172.16.10.10) cannot reach server web1 (172.16.20.10). Diagnose and repair the network."
+    elif sc_id == "G3":
+        _start_topology("core3", "missing_core_route")
+        STATE["active_fault"] = "G3 (3-Router Core: Missing route on rtr2)"
+        prompt = "Host clientA (192.168.10.10) cannot reach server srvB (192.168.30.10) across the 3-router core network. Diagnose and repair the network."
     else:
         _start_topology("enterprise")
         desc = inject_fault(net_tools.NET, sc_id)
@@ -348,7 +358,7 @@ def api_agent_stream(req: PromptRequest):
 
             for step in agent.stream(
                 {"messages": [HumanMessage(content=req.prompt)], "verification_attempts": 0},
-                config={"recursion_limit": 50},
+                config={"recursion_limit": 80},
                 stream_mode="values",
             ):
                 msgs = step["messages"]
@@ -681,6 +691,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <select id="topology-select" onchange="switchTopology(this.value)">
         <option value="enterprise">Topology 1: Enterprise Dual-Router (10.0.x.x)</option>
         <option value="branch">Topology 2: Branch Office Unseen (172.16.x.x)</option>
+        <option value="core3">Topology 3: 3-Router Core Network (192.168.x.x)</option>
       </select>
 
       <button class="btn" id="rollback-btn" onclick="rollbackSnapshot()" disabled>Rollback Last AI Change</button>
@@ -750,6 +761,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <div class="scenario-card" onclick="injectScenario('G2', this)">
             <div class="sc-top"><span class="sc-id">G2 // UNSEEN COMPOUND</span><span class="sc-tag">172.16.x.x L3+L2</span></div>
             <div class="sc-desc">Branch topology: missing route on gwA AND web1-eth0 DOWN.</div>
+          </div>
+            <div class="scenario-card" onclick="injectScenario('G3', this)">
+            <div class="sc-top"><span class="sc-id">G3 // 3-ROUTER CORE</span><span class="sc-tag">rtr1-rtr2-rtr3</span></div>
+            <div class="sc-desc">3-Router multi-hop core: missing route to 192.168.30.0/24 on middle router rtr2.</div>
           </div>
         </div>
 
@@ -978,23 +993,31 @@ HTML_PAGE = r"""<!DOCTYPE html>
       const svg = document.getElementById('topo-svg');
       const isBranch = snap.topology_id === 'branch';
 
-      const coords = isBranch ? {
-        'client1': { x: 95,  y: 155 },
-        's3':      { x: 235, y: 155 },
-        'gwA':     { x: 345, y: 155 },
-        'gwB':     { x: 455, y: 155 },
-        's4':      { x: 565, y: 155 },
-        'web1':    { x: 695, y: 155 }
-      } : {
-        'h1': { x: 85,  y: 85  },
-        'h2': { x: 85,  y: 225 },
-        's1': { x: 220, y: 155 },
-        'r1': { x: 335, y: 155 },
-        'r2': { x: 455, y: 155 },
-        's2': { x: 570, y: 155 },
-        'h3': { x: 700, y: 85  },
-        'h4': { x: 700, y: 225 }
-      };
+      const coords = snap.topology_id === 'branch' ? {
+   'client1': { x: 95,  y: 155 },
+   's3':      { x: 235, y: 155 },
+   'gwA':     { x: 345, y: 155 },
+   'gwB':     { x: 455, y: 155 },
+   's4':      { x: 565, y: 155 },
+   'web1':    { x: 695, y: 155 }
+ } : (snap.topology_id === 'core3' ? {
+   'clientA': { x: 75,  y: 155 },
+   's5':      { x: 185, y: 155 },
+   'rtr1':    { x: 290, y: 155 },
+   'rtr2':    { x: 400, y: 155 },
+   'rtr3':    { x: 510, y: 155 },
+   's6':      { x: 615, y: 155 },
+   'srvB':    { x: 715, y: 155 }
+ } : {
+   'h1': { x: 85,  y: 85  },
+   'h2': { x: 85,  y: 225 },
+   's1': { x: 220, y: 155 },
+   'r1': { x: 335, y: 155 },
+   'r2': { x: 455, y: 155 },
+   's2': { x: 570, y: 155 },
+   'h3': { x: 700, y: 85  },
+   'h4': { x: 700, y: 225 }
+ });
 
       const style = getComputedStyle(document.documentElement);
       const colGreen = style.getPropertyValue('--accent-green').trim();

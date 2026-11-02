@@ -75,9 +75,29 @@ def build_network_agent(model_name: str = "qwen2.5:7b"):
 
     def verification_gate_node(state: AgentState):
         attempts = state.get("verification_attempts", 0)
-        if not net_tools.NET or attempts >= 3:
+        if not net_tools.NET or attempts >= 4:
             return {"verification_attempts": attempts + 1}
 
+        # 1. If running a Global Network Audit ("Audit this Mininet network..."), verify ALL nodes & host pairs!
+        if net_tools.MEMORY.is_global_audit:
+            with net_tools.CMD_LOCK:
+                remaining = net_tools._scan_global_anomalies()
+            if remaining:
+                feedback = HumanMessage(
+                    content=(
+                        f"[AUTOMATED VERIFICATION GATE FAILED]: You stopped calling tools, but the global network audit "
+                        f"shows {len(remaining)} unresolved anomaly/anomalies remaining:\n"
+                        + "\n".join(f"- {a}" for a in remaining[:4])
+                        + "\nContinue calling the remediation tools until every anomaly above is fixed!"
+                    )
+                )
+                return {
+                    "messages": [feedback],
+                    "verification_attempts": attempts + 1,
+                }
+            return {"verification_attempts": attempts + 1}
+
+        # 2. Otherwise, verify the specific source/destination pair
         src_node = net_tools.MEMORY.active_src
         dst_ip = net_tools.MEMORY.active_dst
 

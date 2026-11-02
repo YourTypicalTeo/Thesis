@@ -28,6 +28,64 @@ WRITE_TOOLS = {
 }
 
 
+def build_three_router_core_topology() -> Mininet:
+    """
+    G3: A 3-Router Multi-Hop Core Network (clientA <-> s5 <-> rtr1 <-> rtr2 <-> rtr3 <-> s6 <-> srvB)
+    across 192.168.10.0/24, 10.10.1.0/30, 10.10.2.0/30, and 192.168.30.0/24.
+    Injects a multi-hop routing fault on rtr2 AND a link failure on rtr3-lan.
+    """
+    setLogLevel("warning")
+    net = Mininet(switch=OVSBridge, controller=None)
+
+    clientA = net.addHost("clientA", ip="192.168.10.10/24")
+    srvB = net.addHost("srvB", ip="192.168.30.10/24")
+    rtr1 = net.addHost("rtr1", ip="192.168.10.1/24")
+    rtr2 = net.addHost("rtr2", ip="10.10.1.2/30")
+    rtr3 = net.addHost("rtr3", ip="192.168.30.1/24")
+
+    s5 = net.addSwitch("s5")
+    s6 = net.addSwitch("s6")
+
+    net.addLink(clientA, s5, intfName1="clientA-eth0")
+    net.addLink(rtr1, s5, intfName1="rtr1-lan")
+    net.addLink(rtr1, rtr2, intfName1="rtr1-wan", intfName2="rtr2-w1")
+    net.addLink(rtr2, rtr3, intfName1="rtr2-w2", intfName2="rtr3-wan")
+    net.addLink(rtr3, s6, intfName1="rtr3-lan")
+    net.addLink(srvB, s6, intfName1="srvB-eth0")
+
+    net.start()
+
+    # Configure rtr1
+    rtr1.cmd("ip addr flush dev rtr1-lan && ip addr add 192.168.10.1/24 dev rtr1-lan && ip link set rtr1-lan up")
+    rtr1.cmd("ip addr flush dev rtr1-wan && ip addr add 10.10.1.1/30 dev rtr1-wan && ip link set rtr1-wan up")
+    rtr1.cmd("sysctl -w net.ipv4.ip_forward=1")
+
+    # Configure rtr2 (Core transit router)
+    rtr2.cmd("ip addr flush dev rtr2-w1 && ip addr add 10.10.1.2/30 dev rtr2-w1 && ip link set rtr2-w1 up")
+    rtr2.cmd("ip addr flush dev rtr2-w2 && ip addr add 10.10.2.1/30 dev rtr2-w2 && ip link set rtr2-w2 up")
+    rtr2.cmd("sysctl -w net.ipv4.ip_forward=1")
+
+    # Configure rtr3
+    rtr3.cmd("ip addr flush dev rtr3-lan && ip addr add 192.168.30.1/24 dev rtr3-lan && ip link set rtr3-lan up")
+    rtr3.cmd("ip addr flush dev rtr3-wan && ip addr add 10.10.2.2/30 dev rtr3-wan && ip link set rtr3-wan up")
+    rtr3.cmd("sysctl -w net.ipv4.ip_forward=1")
+
+    # End-host gateways
+    clientA.cmd("ip route replace default via 192.168.10.1")
+    srvB.cmd("ip route replace default via 192.168.30.1")
+
+    # Multi-hop static routes
+    rtr1.cmd("ip route replace 192.168.30.0/24 via 10.10.1.2")
+    rtr1.cmd("ip route replace 10.10.2.0/30 via 10.10.1.2")
+    rtr2.cmd("ip route replace 192.168.10.0/24 via 10.10.1.1")
+    rtr2.cmd("ip route replace 192.168.30.0/24 via 10.10.2.2")
+    rtr3.cmd("ip route replace 192.168.10.0/24 via 10.10.2.1")
+    rtr3.cmd("ip route replace 10.10.1.0/30 via 10.10.2.1")
+
+    # Inject fault on the 3-router core: delete forward route on core router rtr2
+    rtr2.cmd("ip route del 192.168.30.0/24")
+    return net
+
 def build_branch_office_topology(inject_problem: str = "healthy") -> Mininet:
     """
     A different Mininet topology with different hostnames (client1, web1),
@@ -105,7 +163,7 @@ def run_single_evaluation(
     try:
         for step in agent.stream(
             {"messages": [("user", prompt)], "verification_attempts": 0},
-            config={"recursion_limit": 50},
+            config={"recursion_limit": 80},
             stream_mode="values",
         ):
             msg = step["messages"][-1]
@@ -214,6 +272,20 @@ if __name__ == "__main__":
         results.append(res)
     finally:
         net.stop()
+
+        net = build_three_router_core_topology()
+        try:
+            res = run_single_evaluation(
+                net=net,
+                prompt="Host clientA (192.168.10.10) cannot reach server srvB (192.168.30.10) across the 3-router core network. Diagnose and repair the network.",
+                verify_fn=lambda n: verify_ping_and_qos(n, "clientA", "192.168.30.10"),
+                description="Unseen 3-Router Core Topology (rtr1-rtr2-rtr3): Missing core route on rtr2",
+                scenario_id="G3",
+                model_name=args.model,
+            )
+            results.append(res)
+        finally:
+            net.stop()
 
     print("\n" + "=" * 90)
     print(f" FINAL THESIS BENCHMARK SUMMARY TABLE ({args.model})")
