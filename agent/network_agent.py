@@ -49,7 +49,7 @@ class AgentState(TypedDict):
     verification_attempts: int
 
 
-def build_network_agent(model_name: str = "qwen2.5:7b"):
+def build_network_agent(model_name: str = "qwen2.5:7b", temperature: float = 0.0, seed: int = 42):
     """
     Builds a stateful LangGraph agent with a topology-agnostic Verification Gate node
     that validates both 0% packet loss and low RTT latency (<100ms) before termination.
@@ -58,9 +58,9 @@ def build_network_agent(model_name: str = "qwen2.5:7b"):
 
     llm = ChatOllama(
         model=model_name,
-        temperature=0.0,
+        temperature=temperature,
         num_ctx=8192,
-        seed=42,
+        seed=seed,
     ).bind_tools(net_tools.AGENT_TOOLS)
 
     def reasoner_node(state: AgentState):

@@ -1,14 +1,14 @@
 id,model,status,turns,read,write,total,time,description
-F0,qwen2.5:7b,PASS,1,1,0,1,8.97,Healthy Network Baseline (Must make 0 unnecessary changes)
-F1,qwen2.5:7b,PASS,5,4,1,5,10.78,Host interface h2-eth0 set to DOWN
-F2,qwen2.5:7b,PASS,5,3,2,5,13.11,WAN transit interface r1-eth2 on router r1 set to DOWN
-F3,qwen2.5:7b,PASS,5,3,2,5,11.51,Host h1 configured with wrong subnet IP (10.0.99.10/24 instead of 10.0.1.10/24) and lost default gateway
-F4,qwen2.5:7b,PASS,4,3,1,4,8.2,Default gateway deleted on host h1
-F5,qwen2.5:7b,PASS,4,3,1,4,10.93,Static route to 10.0.2.0/24 via 192.168.100.2 deleted from router r1
-F6,qwen2.5:7b,PASS,4,3,1,4,12.84,Return static route to 10.0.1.0/24 via 192.168.100.1 deleted from router r2
-F7,qwen2.5:7b,PASS,5,3,2,5,12.8,Static route 10.0.2.0/24 missing on r1 AND interface h3-eth0 is DOWN on h3
-F8,qwen2.5:7b,PASS,4,3,1,4,11.8,Firewall ACL (iptables FORWARD DROP) blocking traffic on router r1
-F9,qwen2.5:7b,PASS,4,3,1,4,10.04,WAN Link QoS Degradation (350ms latency & 60% packet loss via tc netem on r1-eth2)
-G1,qwen2.5:7b,PASS,4,3,1,4,10.28,Unseen Topology (172.16.x.x): Missing return route on gwB
-G2,qwen2.5:7b,PASS,5,3,2,5,10.79,Unseen Topology (172.16.x.x): Missing route on gwA AND web1-eth0 DOWN
-G3,qwen2.5:7b,PASS,4,3,1,4,12.8,Unseen 3-Router Core Topology (rtr1-rtr2-rtr3): Missing core route on rtr2
+F0,qwen2.5:3b,PASS,1,1,0,1,1.91,Healthy Network Baseline (Must make 0 unnecessary changes)
+F1,qwen2.5:3b,PASS,4,3,1,4,8.79,Host interface h2-eth0 set to DOWN
+F2,qwen2.5:3b,PASS,4,2,2,4,23.45,WAN transit interface r1-eth2 on router r1 set to DOWN
+F3,qwen2.5:3b,FAIL,3,2,1,3,15.74,Host h1 configured with wrong subnet IP (10.0.99.10/24 instead of 10.0.1.10/24) and lost default gateway
+F4,qwen2.5:3b,PASS,3,2,1,3,56.71,Default gateway deleted on host h1
+F5,qwen2.5:3b,PASS,3,2,1,3,11.54,Static route to 10.0.2.0/24 via 192.168.100.2 deleted from router r1
+F6,qwen2.5:3b,FAIL,4,3,1,4,31.41,Return static route to 10.0.1.0/24 via 192.168.100.1 deleted from router r2
+F7,qwen2.5:3b,PASS,4,2,2,4,23.14,Static route 10.0.2.0/24 missing on r1 AND interface h3-eth0 is DOWN on h3
+F8,qwen2.5:3b,PASS,2,1,1,2,5.77,Firewall ACL (iptables FORWARD DROP) blocking traffic on router r1
+F9,qwen2.5:3b,PASS,4,3,1,4,11.26,WAN Link QoS Degradation (350ms latency & 60% packet loss via tc netem on r1-eth2)
+G1,qwen2.5:3b,PASS,5,2,3,5,23.27,Unseen Topology (172.16.x.x): Missing return route on gwB
+G2,qwen2.5:3b,PASS,4,2,2,4,25.75,Unseen Topology (172.16.x.x): Missing route on gwA AND web1-eth0 DOWN
+G3,qwen2.5:3b,PASS,2,1,1,2,6.22,Unseen 3-Router Core Topology (rtr1-rtr2-rtr3): Missing core route on rtr2
