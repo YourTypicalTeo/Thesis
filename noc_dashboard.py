@@ -1,4 +1,3 @@
-import csv
 import ipaddress
 import json
 import queue
@@ -22,9 +21,12 @@ from pydantic import BaseModel
 import tools.network_tools as net_tools
 from agent.network_agent import build_network_agent
 from experiments.fault_injector import BENCHMARK_SCENARIOS, inject_fault
-from experiments.run_benchmarks import build_branch_office_topology
+from experiments.run_benchmarks import (
+    build_branch_office_topology,
+    build_three_router_core_topology,
+)
 from topologies.multi_router_topo import build_multi_router_network
-from experiments.run_benchmarks import build_branch_office_topology, build_three_router_core_topology
+
 WRITE_TOOLS = {
     "set_interface_state",
     "configure_interface_ip",
@@ -66,16 +68,16 @@ def _start_topology(topo_id: str, branch_fault: str = "healthy"):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    print("\n[+] Initializing Mininet topology for AION-NOC Dashboard...")
+    print("\n[+] Initializing Mininet topology for AegisNet Dashboard...")
     _start_topology("enterprise")
-    print("[+] AION-NOC Dashboard ready at: http://127.0.0.1:8000\n")
+    print("[+] AegisNet Dashboard ready at: http://127.0.0.1:8000\n")
     yield
     print("\n[*] Shutting down Mininet topology...")
     if net_tools.NET is not None:
         net_tools.NET.stop()
 
 
-app = FastAPI(title="AION-NOC Autonomous Network Operations Center", lifespan=lifespan)
+app = FastAPI(title="AegisNet Autonomous Network Operations Center", lifespan=lifespan)
 
 
 def get_live_network_snapshot() -> Dict[str, Any]:
@@ -249,16 +251,6 @@ class ToggleIntfRequest(BaseModel):
 @app.get("/api/state")
 def api_get_state():
     return get_live_network_snapshot()
-
-
-@app.get("/api/benchmarks")
-def api_get_benchmarks():
-    csv_path = PROJECT_ROOT / "experiments" / "benchmark_results.csv"
-    rows = []
-    if csv_path.exists():
-        with open(csv_path, "r", encoding="utf-8") as f:
-            rows = list(csv.DictReader(f))
-    return {"scenarios": BENCHMARK_SCENARIOS, "results": rows}
 
 
 @app.post("/api/topology")
@@ -455,7 +447,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>AION-NOC // Autonomous LLM Network Operations Center</title>
+  <title>AegisNet // Autonomous LLM Network Operations Center</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
@@ -666,9 +658,6 @@ HTML_PAGE = r"""<!DOCTYPE html>
       border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px;
       font-family: 'Inter', sans-serif; font-size: 12.5px; resize: none; height: 52px;
     }
-    .bar-track { width: 100%; background: var(--bg-base); height: 8px; border-radius: 4px; overflow: hidden; display: flex; }
-    .bar-fill-read { background: var(--accent-cyan); height: 100%; }
-    .bar-fill-write { background: var(--accent-amber); height: 100%; }
   </style>
 </head>
 <body>
@@ -677,7 +666,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <div class="brand">
       <div class="brand-mark">AI</div>
       <div>
-        <div class="brand-title">AION-NOC // Autonomous Network Operations Center</div>
+        <div class="brand-title">AegisNet // Autonomous Network Operations Center</div>
         <div class="brand-sub">L2/L3/L4/QoS Mininet Plane • LangGraph Verification Gate • Ollama (qwen2.5:7b)</div>
       </div>
     </div>
@@ -703,11 +692,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
   <main class="workspace">
 
-    <!-- COLUMN 1: 12-SCENARIO FAULT MATRIX & MANAGEMENT PRESETS -->
+    <!-- COLUMN 1: 13-SCENARIO FAULT MATRIX & MANAGEMENT PRESETS -->
     <section class="panel">
       <div class="panel-header">
         <div class="center-tabs">
-          <button class="tab-btn active" id="left-tab-faults" onclick="switchLeftTab('faults')">Fault Matrix (12)</button>
+          <button class="tab-btn active" id="left-tab-faults" onclick="switchLeftTab('faults')">Fault Matrix (13)</button>
           <button class="tab-btn" id="left-tab-mgmt" onclick="switchLeftTab('mgmt')">Management Intents</button>
         </div>
         <span class="mono" id="active-fault-label">F0</span>
@@ -762,7 +751,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
             <div class="sc-top"><span class="sc-id">G2 // UNSEEN COMPOUND</span><span class="sc-tag">172.16.x.x L3+L2</span></div>
             <div class="sc-desc">Branch topology: missing route on gwA AND web1-eth0 DOWN.</div>
           </div>
-            <div class="scenario-card" onclick="injectScenario('G3', this)">
+          <div class="scenario-card" onclick="injectScenario('G3', this)">
             <div class="sc-top"><span class="sc-id">G3 // 3-ROUTER CORE</span><span class="sc-tag">rtr1-rtr2-rtr3</span></div>
             <div class="sc-desc">3-Router multi-hop core: missing route to 192.168.30.0/24 on middle router rtr2.</div>
           </div>
@@ -790,14 +779,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
       </div>
     </section>
 
-    <!-- COLUMN 2: INTERACTIVE TOPOLOGY MAP + CLICKABLE NODE DRAWER + TABLES -->
+    <!-- COLUMN 2: INTERACTIVE TOPOLOGY MAP + CLICKABLE NODE DRAWER + LIVE INSPECTOR -->
     <section class="panel">
       <div class="panel-header">
         <span>Live Network Topology (Click Any Node to Inspect / Control)</span>
-        <div class="center-tabs">
-          <button class="tab-btn active" id="tab-btn-inspector" onclick="switchCenterTab('inspector')">Live Node Inspector</button>
-          <button class="tab-btn" id="tab-btn-benchmarks" onclick="switchCenterTab('benchmarks')">Thesis Benchmark Suite (12/12)</button>
-        </div>
+        <span class="badge info">LIVE NODE INSPECTOR</span>
       </div>
 
       <div class="topology-container">
@@ -832,24 +818,6 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <tbody id="node-table-body"></tbody>
         </table>
       </div>
-
-      <div class="panel-body" id="view-benchmarks" style="padding: 0; display: none;">
-        <table class="noc-table">
-          <thead>
-            <tr>
-              <th>Scenario</th>
-              <th>Status</th>
-              <th>Turns</th>
-              <th>Reads</th>
-              <th>Writes</th>
-              <th>Read / Write Ratio</th>
-              <th>MTTR (s)</th>
-              <th>Fault Description</th>
-            </tr>
-          </thead>
-          <tbody id="benchmark-table-body"></tbody>
-        </table>
-      </div>
     </section>
 
     <!-- COLUMN 3: AI AGENT EXECUTION STREAM & RCA REPORT EXPORT -->
@@ -875,7 +843,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
             <span class="badge info">READY</span>
             <span>Closed-Loop ReAct + Verification Gate</span>
           </div>
-          <div class="trace-body">Select any fault scenario (F1–F9 or G1–G2) on the left—or click any node on the topology map to manually toggle interfaces—then click "Run Autonomous AI Remediation".</div>
+          <div class="trace-body">Select any fault scenario (F1–F9 or G1–G3) on the left—or click any node on the topology map to manually toggle interfaces—then click "Run Autonomous AI Remediation".</div>
         </div>
       </div>
 
@@ -899,7 +867,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     let selectedDrawerNode = null;
 
     function initTheme() {
-      const saved = localStorage.getItem('aion_noc_theme') || 'dark';
+      const saved = localStorage.getItem('aegisnet_theme') || 'dark';
       document.documentElement.setAttribute('data-theme', saved);
       document.getElementById('theme-toggle-btn').textContent = saved === 'dark' ? 'Light Mode' : 'Dark Mode';
     }
@@ -907,7 +875,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       const current = document.documentElement.getAttribute('data-theme');
       const next = current === 'dark' ? 'light' : 'dark';
       document.documentElement.setAttribute('data-theme', next);
-      localStorage.setItem('aion_noc_theme', next);
+      localStorage.setItem('aegisnet_theme', next);
       document.getElementById('theme-toggle-btn').textContent = next === 'dark' ? 'Light Mode' : 'Dark Mode';
       if (currentSnapshot) renderTopologySVG(currentSnapshot);
     }
@@ -921,14 +889,6 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
     function setMgmtIntent(promptText) {
       document.getElementById('agent-prompt').value = promptText;
-    }
-
-    function switchCenterTab(tab) {
-      document.getElementById('view-inspector').style.display = tab === 'inspector' ? 'block' : 'none';
-      document.getElementById('view-benchmarks').style.display = tab === 'benchmarks' ? 'block' : 'none';
-      document.getElementById('tab-btn-inspector').classList.toggle('active', tab === 'inspector');
-      document.getElementById('tab-btn-benchmarks').classList.toggle('active', tab === 'benchmarks');
-      if (tab === 'benchmarks') loadBenchmarkResults();
     }
 
     async function refreshState() {
@@ -991,33 +951,32 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
     function renderTopologySVG(snap) {
       const svg = document.getElementById('topo-svg');
-      const isBranch = snap.topology_id === 'branch';
 
       const coords = snap.topology_id === 'branch' ? {
-   'client1': { x: 95,  y: 155 },
-   's3':      { x: 235, y: 155 },
-   'gwA':     { x: 345, y: 155 },
-   'gwB':     { x: 455, y: 155 },
-   's4':      { x: 565, y: 155 },
-   'web1':    { x: 695, y: 155 }
- } : (snap.topology_id === 'core3' ? {
-   'clientA': { x: 75,  y: 155 },
-   's5':      { x: 185, y: 155 },
-   'rtr1':    { x: 290, y: 155 },
-   'rtr2':    { x: 400, y: 155 },
-   'rtr3':    { x: 510, y: 155 },
-   's6':      { x: 615, y: 155 },
-   'srvB':    { x: 715, y: 155 }
- } : {
-   'h1': { x: 85,  y: 85  },
-   'h2': { x: 85,  y: 225 },
-   's1': { x: 220, y: 155 },
-   'r1': { x: 335, y: 155 },
-   'r2': { x: 455, y: 155 },
-   's2': { x: 570, y: 155 },
-   'h3': { x: 700, y: 85  },
-   'h4': { x: 700, y: 225 }
- });
+        'client1': { x: 95,  y: 155 },
+        's3':      { x: 235, y: 155 },
+        'gwA':     { x: 345, y: 155 },
+        'gwB':     { x: 455, y: 155 },
+        's4':      { x: 565, y: 155 },
+        'web1':    { x: 695, y: 155 }
+      } : (snap.topology_id === 'core3' ? {
+        'clientA': { x: 75,  y: 155 },
+        's5':      { x: 185, y: 155 },
+        'rtr1':    { x: 290, y: 155 },
+        'rtr2':    { x: 400, y: 155 },
+        'rtr3':    { x: 510, y: 155 },
+        's6':      { x: 615, y: 155 },
+        'srvB':    { x: 715, y: 155 }
+      } : {
+        'h1': { x: 85,  y: 85  },
+        'h2': { x: 85,  y: 225 },
+        's1': { x: 220, y: 155 },
+        'r1': { x: 335, y: 155 },
+        'r2': { x: 455, y: 155 },
+        's2': { x: 570, y: 155 },
+        'h3': { x: 700, y: 85  },
+        'h4': { x: 700, y: 225 }
+      });
 
       const style = getComputedStyle(document.documentElement);
       const colGreen = style.getPropertyValue('--accent-green').trim();
@@ -1156,7 +1115,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     function exportRCAReport() {
       if (!lastRCAData) return;
       const r = lastRCAData;
-      let md = `# AION-NOC Incident Root Cause Analysis (RCA) Report\n\n`;
+      let md = `# AegisNet Incident Root Cause Analysis (RCA) Report\n\n`;
       md += `- **Timestamp:** ${r.timestamp}\n`;
       md += `- **Active Scenario:** ${r.scenario}\n`;
       md += `- **Operator Intent:** ${r.prompt}\n`;
@@ -1173,7 +1132,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `AION_NOC_RCA_Report_${Date.now()}.md`;
+      a.download = `AegisNet_RCA_Report_${Date.now()}.md`;
       a.click();
     }
 
@@ -1330,45 +1289,13 @@ HTML_PAGE = r"""<!DOCTYPE html>
       }
     }
 
-    async function loadBenchmarkResults() {
-      const res = await fetch('/api/benchmarks');
-      const data = await res.json();
-      const tbody = document.getElementById('benchmark-table-body');
-      if (!data.results || data.results.length === 0) {
-        tbody.innerHTML = `<tr><td colspan="8" class="mono">No benchmark_results.csv found yet.</td></tr>`;
-        return;
-      }
-      tbody.innerHTML = data.results.map(r => {
-        const reads = parseInt(r.read || 0);
-        const writes = parseInt(r.write || 0);
-        const total = Math.max(reads + writes, 1);
-        const rPct = Math.round((reads / total) * 100);
-        const wPct = 100 - rPct;
-        return `<tr>
-          <td class="mono" style="font-weight:700;">${r.id}</td>
-          <td><span class="badge ${r.status}">${r.status}</span></td>
-          <td class="mono">${r.turns}</td>
-          <td class="mono" style="color:var(--accent-cyan)">${reads}</td>
-          <td class="mono" style="color:var(--accent-amber)">${writes}</td>
-          <td style="width:140px; vertical-align:middle;">
-            <div class="bar-track">
-              <div class="bar-fill-read" style="width:${rPct}%"></div>
-              <div class="bar-fill-write" style="width:${wPct}%"></div>
-            </div>
-          </td>
-          <td class="mono">${r.time}s</td>
-          <td style="color:var(--text-secondary)">${r.description}</td>
-        </tr>`;
-      }).join('');
-    }
-
     initTheme();
     refreshState();
   </script>
 </body>
 </html>
 """
-
+""
 
 @app.get("/", response_class=HTMLResponse)
 def serve_noc_ui():
