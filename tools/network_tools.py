@@ -5,7 +5,7 @@ import threading
 from typing import Any, Dict, List, Literal, Optional, Tuple
 from langchain_core.tools import tool
 
-NET = None
+NET: Any= None
 CMD_LOCK = threading.Lock()
 
 
