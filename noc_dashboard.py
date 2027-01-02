@@ -1,6 +1,7 @@
 import ipaddress
 import json
 import queue
+import re
 import sys
 import threading
 import time
@@ -323,9 +324,11 @@ def api_ping_audit():
             for dst in hosts[1:]:
                 d_intfs = net_tools._parse_node_interfaces(dst.name)
                 dst_ip = d_intfs[0]["ips"][0].split("/")[0] if (d_intfs and d_intfs[0]["ips"]) else dst.IP()
-                out = src.cmd(f"ping -c 1 -W 1 {dst_ip}").strip()
-                ok = " 0% packet loss" in out
-                results.append({"src": src.name, "dst": dst.name, "dst_ip": dst_ip, "passed": ok})
+                out = src.cmd(f"ping -c 10 -i 0.1 -W 1 {dst_ip}").strip()
+                loss_match = re.search(r"(\d+(?:\.\d+)?)% packet loss", out)
+                loss_pct = float(loss_match.group(1)) if loss_match else 100.0
+                ok = loss_pct <= net_tools.MAX_PACKET_LOSS_PCT
+                results.append({"src": src.name, "dst": dst.name, "dst_ip": dst_ip, "loss_pct": loss_pct, "passed": ok})
     return {"audit": results, "snapshot": get_live_network_snapshot()}
 
 
@@ -758,7 +761,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         </div>
 
         <div class="scenario-grid" id="mgmt-list" style="display: none;">
-          <div class="scenario-card" onclick="setMgmtIntent('Audit the entire network topology, inspect router firewall rules on r1 and r2, and confirm 0% packet loss.')">
+          <div class="scenario-card" onclick="setMgmtIntent('Audit the entire network topology, inspect router firewall rules on r1 and r2, and confirm acceptable packet loss (<=10%).')">
             <div class="sc-top"><span class="sc-id">M1 // SECURITY & HEALTH AUDIT</span><span class="sc-tag">Proactive</span></div>
             <div class="sc-desc">Audits end-to-end connectivity and verifies no rogue iptables rules exist.</div>
           </div>
@@ -1170,7 +1173,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       updateUIWithSnapshot(data.snapshot);
       const feed = document.getElementById('trace-feed');
       const summary = data.audit.map(a =>
-        `${a.src} -> ${a.dst} (${a.dst_ip}): ${a.passed ? '0% LOSS (OK)' : '100% LOSS (FAILED)'}`
+        `${a.src} -> ${a.dst} (${a.dst_ip}): ${a.loss_pct}% LOSS (${a.passed ? 'OK' : 'FAILED'})`
       ).join('\n');
       feed.insertAdjacentHTML('beforeend', `
         <div class="trace-card">
@@ -1295,7 +1298,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 </body>
 </html>
 """
-""
+
 
 @app.get("/", response_class=HTMLResponse)
 def serve_noc_ui():

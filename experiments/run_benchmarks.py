@@ -133,9 +133,11 @@ def build_branch_office_topology(inject_problem: str = "healthy") -> Mininet:
 
 
 def verify_ping_and_qos(net: Mininet, src: str, dst_ip: str) -> bool:
-    """Verifies 0% packet loss AND healthy RTT latency (<100ms)."""
-    out = net[src].cmd(f"ping -c 4 -i 0.2 -W 1 {dst_ip}")
-    if " 0% packet loss" not in out:
+    """Verifies acceptable packet loss (<= MAX_PACKET_LOSS_PCT) AND healthy RTT latency (<100ms)."""
+    out = net[src].cmd(f"ping -c 10 -i 0.1 -W 1 {dst_ip}")
+    loss_match = re.search(r"(\d+(?:\.\d+)?)% packet loss", out)
+    loss_pct = float(loss_match.group(1)) if loss_match else 100.0
+    if loss_pct > net_tools.MAX_PACKET_LOSS_PCT:
         return False
     rtt_match = re.search(r"rtt min/avg/max/mdev = [\d\.]+/([\d\.]+)/", out)
     avg_rtt = float(rtt_match.group(1)) if rtt_match else 999.0

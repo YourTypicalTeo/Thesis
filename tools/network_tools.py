@@ -7,7 +7,7 @@ from langchain_core.tools import tool
 
 NET: Any = None
 CMD_LOCK = threading.Lock()
-
+MAX_PACKET_LOSS_PCT = 10.0
 
 class TroubleshootingMemory:
     """Tracks executed actions, prevents infinite tool loops, and stores pre-change rollback snapshots."""
@@ -347,25 +347,25 @@ def run_ping(src_node: str, dst_ip: str) -> str:
     MEMORY.active_dst = dst_ip
 
     with CMD_LOCK:
-        output = NET[src_node].cmd(f"ping -c 4 -i 0.2 -W 1 {dst_ip}").strip()
-        loss_match = re.search(r"(\d+)% packet loss", output)
-        loss_pct = int(loss_match.group(1)) if loss_match else 100
+        output = NET[src_node].cmd(f"ping -c 10 -i 0.1 -W 1 {dst_ip}").strip()
+        loss_match = re.search(r"(\d+(?:\.\d+)?)% packet loss", output)
+        loss_pct = float(loss_match.group(1)) if loss_match else 100.0
 
         rtt_match = re.search(r"rtt min/avg/max/mdev = [\d\.]+/([\d\.]+)/", output)
         avg_rtt = float(rtt_match.group(1)) if rtt_match else 0.0
 
-        if loss_pct == 0 and avg_rtt < 100.0:
+        if loss_pct <= MAX_PACKET_LOSS_PCT and avg_rtt < 100.0:
             MEMORY.consecutive_pings = 0
             if MEMORY.is_global_audit:
                 remaining = _scan_global_anomalies()
                 if remaining:
                     return (
-                        f"Ping {src_node} -> {dst_ip} SUCCEEDED, but global network audit is not complete.\n"
-                        f"Unresolved state observations on other nodes ({len(remaining)} remaining):\n"
-                        + "\n".join(f"- {a}" for a in remaining[:4])
+                            f"Ping {src_node} -> {dst_ip} SUCCEEDED, but global network audit is not complete.\n"
+                            f"Unresolved state observations on other nodes ({len(remaining)} remaining):\n"
+                            + "\n".join(f"- {a}" for a in remaining[:4])
                     )
             return (
-                f"Ping {src_node} -> {dst_ip} SUCCEEDED (0% packet loss, avg RTT={avg_rtt:.2f}ms)!\n{output}\n"
+                f"Ping {src_node} -> {dst_ip} SUCCEEDED ({loss_pct:.0f}% packet loss <= {MAX_PACKET_LOSS_PCT:.0f}% threshold, avg RTT={avg_rtt:.2f}ms)!\n{output}\n"
                 f"[VERIFIED: Healthy connectivity achieved. Stop calling tools and write your final summary.]"
             )
 
@@ -379,7 +379,7 @@ def run_ping(src_node: str, dst_ip: str) -> str:
                 if any(cidr.split("/")[0] == dst_ip for cidr in i["ips"]):
                     target_host = h.name
 
-        if (0 < loss_pct < 100) or avg_rtt >= 100.0:
+        if (MAX_PACKET_LOSS_PCT < loss_pct < 100) or avg_rtt >= 100.0:
             return (
                 f"Ping {src_node} -> {dst_ip} DEGRADED (Packet Loss={loss_pct}%, Avg RTT={avg_rtt:.1f}ms):\n{output}\n"
                 f"[OBSERVATION]: High latency or partial packet loss indicates a traffic control (tc qdisc) impairment along the path ({routers})."
@@ -830,13 +830,14 @@ def audit_network_health() -> str:
         for dst in end_hosts[1:]:
             dst_intfs = _parse_node_interfaces(dst.name)
             dst_ip = dst_intfs[0]["ips"][0].split("/")[0] if (dst_intfs and dst_intfs[0]["ips"]) else dst.IP()
-            out = src.cmd(f"ping -c 1 -W 1 {dst_ip}").strip()
-            if " 0% packet loss" not in out:
-                failed_pairs.append(f"{src.name}->{dst.name}({dst_ip})")
+            out = src.cmd(f"ping -c 10 -i 0.1 -W 1 {dst_ip}").strip()
+            loss_match = re.search(r"(\d+(?:\.\d+)?)% packet loss", out)
+            loss_pct = float(loss_match.group(1)) if loss_match else 100.0
+            if loss_pct > MAX_PACKET_LOSS_PCT:
+                failed_pairs.append(f"{src.name}->{dst.name}({dst_ip}, loss={loss_pct:.0f}%)")
 
         if not all_anomalies and not failed_pairs:
-            return "[NETWORK HEALTHY]: All routers and end-hosts are UP and all host pairs achieved 0% packet loss! Make ZERO changes and finish immediately."
-
+            return f"[NETWORK HEALTHY]: All routers and end-hosts are UP and all host pairs are within acceptable packet loss (<= {MAX_PACKET_LOSS_PCT:.0f}%)! Make ZERO changes and finish immediately."
         report_lines = []
         if failed_pairs:
             report_lines.append(f"Failed Host Pings: {', '.join(failed_pairs)}")

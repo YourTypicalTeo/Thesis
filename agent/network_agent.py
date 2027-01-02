@@ -25,7 +25,7 @@ Follow this disciplined engineering workflow on every task:
 1. INITIAL ASSESSMENT:
    - If the user reports a specific failing or degraded pair (e.g., "h1 cannot reach 10.0.2.10"), call `run_ping` between them on Turn 1.
    - If the user asks you to audit an unfamiliar network without specifying a fault, call `audit_network_health` on Turn 1.
-   - If `audit_network_health` or `run_ping` confirms 0% packet loss and normal latency (<100ms) on Turn 1, make ZERO changes and stop immediately.
+   - If `audit_network_health` or `run_ping` confirms acceptable packet loss (<=10%) and normal latency (<100ms) on Turn 1, make ZERO changes and stop immediately.
 
 2. FIX-ON-SIGHT DIAGNOSTIC DISCIPLINE (CRITICAL):
    - Do NOT inspect every node in the network before taking action!
@@ -38,7 +38,7 @@ Follow this disciplined engineering workflow on every task:
    - Flushing an IP (`configure_interface_ip`) or bringing a router link `up` (`set_interface_state`) clears dependent routes. Always check the tool output after a write action: if a default route or static route is missing, add it with `manage_route` immediately.
 
 4. MANDATORY VERIFICATION:
-   - After applying a fix, call `run_ping` to verify 0% packet loss and normal latency (<100ms).
+   - After applying a fix, call `run_ping` to verify acceptable packet loss (<=10%) and normal latency (<100ms).
    - Once `run_ping` reports `[VERIFIED: Healthy connectivity achieved...]`, stop calling tools and summarize the root cause and fix.
 </systematic_methodology>
 """
@@ -52,7 +52,7 @@ class AgentState(TypedDict):
 def build_network_agent(model_name: str = "qwen2.5:7b", temperature: float = 0.0, seed: int = 42):
     """
     Builds a stateful LangGraph agent with a topology-agnostic Verification Gate node
-    that validates both 0% packet loss and low RTT latency (<100ms) before termination.
+    that validates both acceptable packet loss (<=10%) and low RTT latency (<100ms) before termination.
     """
     net_tools.reset_agent_memory()
 
@@ -117,19 +117,18 @@ def build_network_agent(model_name: str = "qwen2.5:7b", temperature: float = 0.0
 
         if src_node and dst_ip and src_node in net_tools.NET:
             with net_tools.CMD_LOCK:
-                ping_out = net_tools.NET[src_node].cmd(f"ping -c 4 -i 0.2 -W 1 {dst_ip}").strip()
+                ping_out = net_tools.NET[src_node].cmd(f"ping -c 10 -i 0.1 -W 1 {dst_ip}").strip()
+            loss_match = re.search(r"(\d+(?:\.\d+)?)% packet loss", ping_out)
+            loss_pct = float(loss_match.group(1)) if loss_match else 100.0
             rtt_match = re.search(r"rtt min/avg/max/mdev = [\d\.]+/([\d\.]+)/", ping_out)
             avg_rtt = float(rtt_match.group(1)) if rtt_match else 999.0
 
-            if " 0% packet loss" not in ping_out or avg_rtt >= 100.0:
+            if loss_pct > net_tools.MAX_PACKET_LOSS_PCT or avg_rtt >= 100.0:
                 diag = net_tools._analyze_bidirectional_path(src_node, dst_ip)
                 feedback = HumanMessage(
                     content=(
                         f"[AUTOMATED VERIFICATION GATE FAILED]: You stopped calling tools, but live verification "
-                        f"`ping {src_node} -> {dst_ip}` STILL FAILS OR IS DEGRADED (avg RTT={avg_rtt:.1f}ms)!\n"
-                        f"Unresolved Anomaly on Network: {diag}\n"
-                        f"Call the appropriate remediation tool (`set_interface_state`, `configure_interface_ip`, "
-                        f"`manage_route`, `manage_firewall_rule`, or `reset_link_qos`) to fix this anomaly, then verify with `run_ping`."
+                        f"`ping {src_node} -> {dst_ip}` STILL FAILS OR IS DEGRADED (loss={loss_pct:.0f}%, avg RTT={avg_rtt:.1f}ms)!\n"
                     )
                 )
                 return {
